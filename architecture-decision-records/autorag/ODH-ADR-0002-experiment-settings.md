@@ -200,7 +200,7 @@ Each Secret supplies one model binding. The pipeline reads the keys below indepe
 | Key | Requirement |
 | --- | --- |
 | `OPENAI_BASE_URL` | Complete API base URL, preserving gateway paths and including `/v1` where required. |
-| `OPENAI_MODEL` | Model ID sent in embedding or chat-completion requests. |
+| `OPENAI_MODEL` | Model ID used for embedding or chat-completion requests during optimization and recorded in the winning pattern. |
 | `OPENAI_API_KEY` | Required for authenticated endpoints. Omit for unauthenticated endpoints. |
 
 ```yaml

@@ -95,7 +95,7 @@ pattern.json
 
 **Proposed on 2026-11-17** · [RHAIRFE-3919](https://redhat.atlassian.net/browse/RHAIRFE-3919)
 
-Patterns record model IDs in the existing `settings.embedding.model_id` and `settings.generation.model_id` fields. Consumers resolve endpoint URLs and credentials from the referenced Secrets at runtime. [ODH-ADR-0002](./ODH-ADR-0002-experiment-settings.md#proposed-openai-compatible-model-support)
+Indexing and inference send the model IDs recorded in `settings.embedding.model_id` and `settings.generation.model_id` for the respective model calls. Consumers resolve endpoint URLs and credentials from the referenced Secrets at runtime. Updating `OPENAI_MODEL` in a Secret affects subsequent optimization runs that use it. Existing patterns continue to send their recorded IDs. [ODH-ADR-0002](./ODH-ADR-0002-experiment-settings.md#proposed-openai-compatible-model-support)
 
 * For direct access, `inference.runtime_spec.connections` carries `embedding_model_secret_name` and `generation_model_secret_name` for notebooks, starter kits, Dashboard tests, and deployed inference. `indexing.pipeline_spec.parameters` carries the embedding Secret name and the generation Secret name when indexing uses the generation model. MaaS patterns use `maas_secret_name`.
 * Index reuse assumes the referenced Secret still resolves to the same embedding endpoint and model and that the corpus revision and indexing settings match. Rebuild the index when the embedding endpoint, model, or behavior changes.
