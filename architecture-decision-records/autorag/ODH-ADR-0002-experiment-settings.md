@@ -45,6 +45,7 @@ Search-space preparation runs **before** text extraction so unresponsive or misc
 - [Corpus locations](#corpus-locations)
 - [Benchmark JSON](#benchmark-json)
 - [Connections](#connections)
+  - [Proposed OpenAI-compatible model support](#proposed-openai-compatible-model-support)
 - [Presets](#presets)
 - [Chunking methods](#chunking-methods)
 - [Retrieval methods](#retrieval-methods)
@@ -55,6 +56,8 @@ Search-space preparation runs **before** text extraction so unresponsive or misc
 ## Pipeline parameters
 
 Public surface of [`pipeline.py`](https://github.com/opendatahub-io/pipelines-components/blob/main/pipelines/training/autorag/documents_rag_optimization_pipeline/pipeline.py) (verify on your **pipelines-components** tag):
+
+The model inputs in this table apply to MaaS. The [proposed OpenAI-compatible extension](#proposed-openai-compatible-model-support) defines a second set of model inputs.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -136,14 +139,14 @@ Row-level evaluation output (`evaluation_results.json`) does **not** repeat `cor
 
 Secrets are Kubernetes Secret **names** (RHOAI Connections). Values are injected as environment variables; they are not pipeline-parameter payloads.
 
-HPO uses **MaaS** for model discovery, embeddings, chat completions, and Ragas evaluation, and **LangChain adapters** for vector upsert and search. AutoRAG does not use a component-specific model registry: the search space is the MaaS catalog constrained by the required `embedding_models` / `generation_models` lists. Production retrieve-and-generate uses the same MaaS Connection ([ODH-ADR-0004](./ODH-ADR-0004-rag-pattern-inference.md#retrieve-and-generation)).
+In MaaS mode, HPO uses **MaaS** for model discovery, embeddings, chat completions, and Ragas evaluation, and **LangChain adapters** for vector upsert and search. AutoRAG does not use a component-specific model registry: the search space is the MaaS catalog constrained by the required `embedding_models` / `generation_models` lists. Production retrieve-and-generate uses the same MaaS Connection ([ODH-ADR-0004](./ODH-ADR-0004-rag-pattern-inference.md#retrieve-and-generation)).
 
 | Capability | Provider | Notes |
 |------------|----------|-------|
 | LLM discovery | **MaaS** | List available chat models for the search space |
 | Chat completion | **MaaS** | Generation during trials |
 | Embeddings | **MaaS** | Embedding calls during trials |
-| Ragas evaluation | **MaaS** | LLM and embedding calls ([ODH-ADR-0005](./ODH-ADR-0005-rag-pattern-evaluation.md#ragas-runtime)) |
+| Ragas evaluation | **MaaS** | LLM and embedding calls ([ODH-ADR-0005](./ODH-ADR-0005-rag-pattern-evaluation.md#overview)) |
 | Vector upsert / search | LangChain adapters | Milvus or PGVector for Agentic Vector RAG, configured by `db_secret_name` |
 
 Trial-time path:
@@ -166,7 +169,75 @@ chunks
 
 Mounted on `search_space_preparation`, `models_pre_selector`, and `rag_templates_optimization`.
 
-**Database** (`db_secret_name`)
+### Proposed OpenAI-compatible model support
+
+**Proposed on 2026-11-17** · [RHAIRFE-3919](https://redhat.atlassian.net/browse/RHAIRFE-3919)
+
+Managed AutoRAG runs can use independently hosted OpenAI-compatible models, including standalone vLLM deployments, without MaaS installation, registration, or routing. Model provisioning, subscription and credential management, provider plugins, changes to other experiment inputs, and the [customer-hosted RAG contract](./ODH-ADR-0007-custom-rag-templates.md) are out of scope.
+
+#### Pipeline inputs and evaluation
+
+Select one model access mode per run and supply the inputs for that mode.
+
+| Mode | Required model inputs | Model selection |
+| --- | --- | --- |
+| MaaS | `maas_secret_name`, `embedding_models`, `generation_models` | Use the supplied candidate lists to search across multiple embedding or generation models. |
+| Direct OpenAI-compatible | `embedding_model_secret_name: str`, `generation_model_secret_name: str` | Use one embedding model and one generation model from Secrets in the run's namespace. |
+
+```yaml
+embedding_model_secret_name: embedding-model-connection
+generation_model_secret_name: vllm-chat-connection
+```
+
+In direct mode, use the selected bindings for every model call, including contextual enrichment and model-backed evaluation. Both bindings stay fixed across trials. The preset still determines which evaluators run. [ODH-ADR-0005](./ODH-ADR-0005-rag-pattern-evaluation.md#overview)
+
+Run records and winning patterns capture the selected model IDs and Secret names. Consumers resolve endpoint URLs from the referenced Secrets at runtime. See [ODH-ADR-0004](./ODH-ADR-0004-rag-pattern-inference.md#proposed-model-connections) for downstream use and [ODH-ADR-0006](./ODH-ADR-0006-mlflow-integration.md#mlflow-mapping-model) for run tracking.
+
+#### Model Secrets
+
+Each Secret supplies one model binding. The pipeline reads the keys below independently of Dashboard metadata. RHOAI Connections provide a form-based way to create and select the Secrets.
+
+| Key | Requirement |
+| --- | --- |
+| `OPENAI_BASE_URL` | Complete API base URL, preserving gateway paths and including `/v1` where required. |
+| `OPENAI_MODEL` | Model ID sent in embedding or chat-completion requests. |
+| `OPENAI_API_KEY` | Required for authenticated endpoints. Omit for unauthenticated endpoints. |
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vllm-chat-connection
+type: Opaque
+stringData:
+  OPENAI_BASE_URL: https://vllm.example.com/v1
+  OPENAI_MODEL: served-chat-model
+  OPENAI_API_KEY: <endpoint-token>
+```
+
+#### Alternatives
+
+One Secret per role supports independent reuse and KFP Secret injection. Multi-model search uses MaaS.
+
+| Alternative | Trade-off |
+| --- | --- |
+| Combined `models_secret_name` | One Connection selector with role-prefixed keys couples the two bindings. |
+| ConfigMap | Reusable GitOps configuration adds access and lifecycle management. |
+| Model binding dictionary | Flexible credential references add fields and validation. |
+| Custom AI Asset endpoints | Reuses Dashboard discovery and credentials, with a Tech Preview dependency and Secret mapping. [Dashboard example](https://github.com/opendatahub-io/odh-dashboard/blob/main/packages/gen-ai/bff/internal/integrations/kubernetes/k8smocks/testdata/custom_endpoint_models.yaml) |
+| Lists of model Secrets | Multiple models per role add selection, validation, and injection complexity. |
+| One MaaS Connection | Shares credentials and requires onboarding every endpoint to MaaS. |
+
+#### Security and risks
+
+* Limit the submitter and run identity to the referenced Secrets independently of the Dashboard session. Reject credential-bearing URLs and omit credentials from parameters, snapshots, logs, and errors. Apply project access controls and platform egress policies, and verify TLS using the configured trusted CAs.
+* Rotate duplicated credentials in every affected Secret. Endpoint availability, capabilities, and model weights may change during a run. Validate Secret injection and authorization on the target RHOAI pipeline backend.
+
+See the [RHOAI Connections API](../operator/ODH-ADR-Operator-0009-connection-api.md), [KFP Kubernetes Secret injection](https://kfp-kubernetes.readthedocs.io/en/kfp-kubernetes-2.17/_modules/kfp/kubernetes/secret.html), and [Kubernetes RBAC resource names](https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources).
+
+### Database
+
+Configured through `db_secret_name`.
 
 AutoRAG derives the active template from exactly one required backend discriminator key in this secret. The database secret is mounted on both `search_space_preparation` and `rag_templates_optimization`:
 
@@ -182,7 +253,9 @@ For Agentic Vector RAG, missing the selected backend's required keys fails valid
 
 `NEO4J_CA_CERT` is injected only into the pipeline steps that initialize Neo4j, including the managed documents indexing pipeline. It is a secret value: it is never copied into `pattern.json`, MLflow parameters, or generated notebooks.
 
-**Object storage** (`test_data_secret_name`, `input_data_secret_name`)
+### Object storage
+
+Configured through `test_data_secret_name` and `input_data_secret_name`.
 
 `documents_discovery` maps input vs test credentials to `INPUT_DATA_AWS_*` and `TEST_DATA_AWS_*`. `text_extraction` uses unprefixed `AWS_*` from the input-data secret.
 
@@ -190,7 +263,7 @@ For Agentic Vector RAG, missing the selected backend's required keys fails valid
 
 ## Presets
 
-Each preset fixes **ingestion, chunking search-space envelope, contextual enrichment, and inference concurrency**. ai4rag still optimizes embedding, retrieval, and generation (from the required model lists) within that envelope. Both presets use the **same KFP resource tier**.
+Each preset fixes **ingestion, chunking search-space envelope, contextual enrichment, and inference concurrency**. Within that envelope, MaaS runs can also search the supplied model lists. In the [proposed direct mode](#proposed-openai-compatible-model-support), model bindings stay fixed while ai4rag searches other eligible settings. Both presets use the **same KFP resource tier**.
 
 | Preset | Chunking methods | Chunk sizes | Chunk overlaps | Docling PDF tables | Contextual enrichment | `inference_max_threads` |
 |--------|------------------|-------------|----------------|--------------------|-----------------------|-------------------------|
