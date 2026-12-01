@@ -42,9 +42,13 @@ Renumbering merged decisions is out of scope for index maintenance.
 
 ## Ownership and maintenance
 
-**Maintainer: TBD.** The platform/architect owner responsible for this index still has to
-be confirmed by [@opendatahub-io/architects](https://github.com/orgs/opendatahub-io/teams/architects);
-see [issue #183](https://github.com/opendatahub-io/architecture-decision-records/issues/183).
+**Maintainer: [@pvanrun01](https://github.com/pvanrun01)** (Paul van Run) — platform
+architect for observability, confirmed in
+[issue #183](https://github.com/opendatahub-io/architecture-decision-records/issues/183) on
+1 Dec 2026.
+
+Route contract questions here before editing this index: whether an ADR establishes, changes
+or duplicates a platform observability contract is the maintainer's call, not the editor's.
 
 Update this index when:
 
