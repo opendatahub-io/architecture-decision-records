@@ -91,7 +91,18 @@ pattern.json
 
 `settings` is the common source for both downstream stages: indexing uses the selected store, chunking, embedding, and extraction settings; inference uses the selected store, retrieval, and generation settings. The originating optimization run's `preset` is copied into `indexing.pipeline_spec.parameters` so full-corpus indexing uses the same preset-defined extraction behavior. Any consumer override must be explicitly permitted by the template, non-secret, and recorded with the request. `pattern.json` may contain connection references, but never connection material.
 
+### Proposed model connections
+
+**Proposed on 2026-11-17** · [RHAIRFE-3919](https://redhat.atlassian.net/browse/RHAIRFE-3919)
+
+Indexing and inference send the model IDs recorded in `settings.embedding.model_id` and `settings.generation.model_id` for the respective model calls. Consumers resolve endpoint URLs and credentials from the referenced Secrets at runtime. Updating `OPENAI_MODEL` in a Secret affects subsequent optimization runs that use it. Existing patterns continue to send their recorded IDs. [ODH-ADR-0002](./ODH-ADR-0002-experiment-settings.md#proposed-openai-compatible-model-support)
+
+* For direct access, `inference.runtime_spec.connections` carries `embedding_model_secret_name` and `generation_model_secret_name` for notebooks, starter kits, Dashboard tests, and deployed inference. `indexing.pipeline_spec.parameters` carries the embedding Secret name and the generation Secret name when indexing uses the generation model. MaaS patterns use `maas_secret_name`.
+* Index reuse assumes the referenced Secret still resolves to the same embedding endpoint and model and that the corpus revision and indexing settings match. Rebuild the index when the embedding endpoint, model, or behavior changes.
+
 ### Example pattern.json
+
+This example shows a MaaS pattern using the existing connection fields.
 
 ```json
 {
@@ -200,7 +211,7 @@ The indexing contract carries graph extraction as `graph_extraction_config`; it 
 
 Retrieve-and-generate consumers use a selected pattern to configure a Responses-compatible endpoint. One-click deployment mounts that pattern as the immutable baseline configuration; the request carries the user's input and only explicitly permitted, non-secret overrides. This supports the Dashboard test experience as well as generated or custom clients.
 
-The Dashboard and generated helpers initialize a deployment from the selected pattern. The serving application resolves MaaS and database connections from its deployment configuration; requests must not contain connection material. Runtime-specific request formats and generated-client details belong to the relevant consumer documentation.
+The Dashboard and generated helpers initialize a deployment from the selected pattern. The serving application resolves model and database connections from its deployment configuration. See [proposed model connections](#proposed-model-connections) for direct endpoint handling. Requests must not contain connection material. Runtime-specific request formats and generated-client details belong to the relevant consumer documentation.
 
 ### Deployment and consumption options
 
@@ -215,7 +226,7 @@ AutoRAG provides the following supported ways to consume a selected pattern. Eac
 
 The indexing notebook is the corresponding full-corpus indexing helper. Generated notebooks, starter kits, and the default deployment must preserve the selected pattern settings; they may expose only allowed non-secret overrides.
 
-One-click deployment exposes the same Responses-compatible API and mounts the selected `pattern.json` read-only as its baseline configuration. The deployed application uses that pattern for the model, store binding, embedding model, retrieval controls, and prompt defaults. Deployment injects MaaS and database credentials only through Secret references (for example, `secretKeyRef`, `envFrom`, or a mounted Secret); `SandboxClaim.spec.env` is limited to non-secret values.
+One-click deployment exposes the same Responses-compatible API and mounts the selected `pattern.json` read-only as its baseline configuration. The deployed application uses that pattern for the model, store binding, embedding model, retrieval controls, and prompt defaults. Deployment injects model and database credentials only through Secret references (for example, `secretKeyRef`, `envFrom`, or a mounted Secret). `SandboxClaim.spec.env` is limited to non-secret values.
 
 #### Responses-compatible request
 
@@ -234,7 +245,7 @@ The mounted pattern supplies the selected model, store binding, embedding model,
 }
 ```
 
-The server applies the mounted pattern and shared prompt/context defaults, retrieves supporting content, and generates the response. The service rejects connection material and caller-supplied store, embedding, or retrieval configuration; it resolves only its deployment-provided MaaS and database credentials.
+The server applies the mounted pattern and shared prompt/context defaults, retrieves supporting content, and generates the response. The service rejects connection material and caller-supplied store, embedding, or retrieval configuration. It resolves only its deployment-provided model and database credentials.
 
 The deployed retrieve-and-generate endpoint accepts authenticated callers only. The deployment validates the caller identity according to the platform's serving policy before serving requests; `/health` is the only unauthenticated endpoint.
 
@@ -242,7 +253,7 @@ The deployed retrieve-and-generate endpoint accepts authenticated callers only. 
 
 Full-corpus indexing is invoked from the selected pattern's `indexing` section. The managed workflow rebuilds the index using the pattern's store binding and selected indexing settings, including graph extraction for graph patterns. `indexing.pipeline_spec.parameters.preset` is copied from the originating optimization run, preserving its preset-defined extraction behavior.
 
-The corpus reference and managed workflow inputs are supplied at submission time, as defined in [ODH-ADR-0002](ODH-ADR-0002-experiment-settings.md). The resulting index must remain associated with the pattern and corpus revision that produced it. Pipeline implementation, storage layout, and task paths are deliberately outside this ADR.
+The corpus reference and managed workflow inputs are supplied at submission time, as defined in [ODH-ADR-0002](ODH-ADR-0002-experiment-settings.md). The resulting index must remain associated with the pattern and corpus revision that produced it. See [proposed model connections](#proposed-model-connections) for direct indexing and index reuse. Pipeline implementation, storage layout, and task paths are deliberately outside this ADR.
 
 ## Related documents
 
