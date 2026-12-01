@@ -692,6 +692,7 @@ Returns aggregated usage data with flexible grouping and time bucketing. All res
 | `budget` | string | Filter by budget id: the result aggregates the events charged to that budget, with `bu_cost` being the budget's charges |
 | `order_by` | string | Sort groups by an aggregate metric (`bu_cost` or `requests`) instead of the group keys — with `limit`, the top-N leaderboard (top consumers, top models). Group keys remain the tiebreaker, so pages stay stable. With a time granularity the bucket leads: the series stays chronological (oldest to newest) and the metric ranks the groups within each bucket |
 | `direction` | string | Sort direction for `order_by`: `asc` or `desc` (default `desc`) |
+| `percentiles` | string | Comma-separated percentiles of the per-request `bu_cost` distribution to include per bucket/group, from the closed set `p50`, `p90`, `p95`, `p99`. Composes with `group_by` and `granularity` — each bucket or group gets its own distribution; the flat query returns one over the whole window. With `group_by=budget`, the distribution is of per-request charges to that budget |
 | `region` | string | Filter by region. Reserved for future. |
 | `cluster` | string | Filter by cluster. Reserved for future.|
 
@@ -725,6 +726,7 @@ The `group_by` dimensions correspond to the dynamic resource keys in the rate ta
 | `usage` | Dynamic map of aggregated usage values. Keys match the cost keys defined in the rate tables (e.g., `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`). The keys present depend on what the rate tables define — new cost keys appear automatically |
 | `bu_cost` | Total BU cost for this bucket/group |
 | `total` | The number of groups the query produced, before the limit truncated the rows — `len(data) < total` means the response is a truncated view; page (offset) or raise `limit` to see the rest |
+| `percentiles` | Percentiles of the per-request `bu_cost` distribution within the bucket/group, present only when requested. The shape the totals hide: `p50` vs `p99` separates uniform usage from a whale tail. Small buckets make noisy percentiles — a p95 over a handful of requests is an order statistic, not a distribution |
 
 The `data` array is always returned, even when it contains a single element.
 
@@ -1178,6 +1180,7 @@ All tables include a `tenant_id` column for multi-tenancy. Dynamic fields (resou
 | `tenant_id` | text | Tenant scope |
 | `name` | text | Unique rate table name (within tenant) |
 | `items` | jsonb | Array of rate items, each with `resource` (dynamic key-value map) and `costs` (dynamic key-value map) |
+| `created_by` / `updated_by` | text | The authenticated caller behind each mutation — the forwarded proxy identity. The audit trail: who changed the configuration, not just when |
 | `created_at` | timestamptz | Creation timestamp |
 | `updated_at` | timestamptz | Last update timestamp |
 
@@ -1195,6 +1198,7 @@ All tables include a `tenant_id` column for multi-tenancy. Dynamic fields (resou
 | `period_duration` | text | ISO 8601 duration (e.g., `P1M`, `P7D`) |
 | `renewal_type` | text | `drain` or `rollover` |
 | `max_carry` | bigint | Maximum rollover BU (null for drain) |
+| `created_by` / `updated_by` | text | The authenticated caller behind each mutation |
 | `created_at` | timestamptz | Creation timestamp |
 | `updated_at` | timestamptz | Last update timestamp |
 
@@ -1209,6 +1213,7 @@ All tables include a `tenant_id` column for multi-tenancy. Dynamic fields (resou
 | `subjects` | jsonb | Array of subjects, each with `kind` and `name` (e.g., `[{"kind": "user", "name": "alice"}, {"kind": "user", "name": "bob"}]`) |
 | `overage` | jsonb | Overage configuration — `soft` with optional rate_ref (null for hard enforcement) |
 | `deduct_overage` | boolean | Whether to deduct previous period overage from next period balance. Default false |
+| `created_by` / `updated_by` | text | The authenticated caller behind each mutation |
 | `created_at` | timestamptz | Creation timestamp |
 | `updated_at` | timestamptz | Last update timestamp |
 
