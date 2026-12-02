@@ -1583,7 +1583,7 @@ The Metering Service exposes Prometheus metrics for monitoring. The admission pa
 | Metric | Source | Description |
 |---|---|---|
 | Admission state distribution | Metering Service | Count of identity objects in each state (`allow` / `over` / `deny`), per tenant |
-| Budget utilization | Metering Service | Current balance as a percentage of the budget limit, per budget |
+| Budget utilization | Metering Service | Spent as a percentage of the opening balance (limit + rollover carry − carried debt), per budget — the same ratio `GET /budgets/{id}/utilization` reports. Rises as the budget drains: a fresh budget's utilization is 0 (nothing spent yet), not 100 — the value a remaining-based definition would produce, inverting the alert semantics |
 | Overage amount | Metering Service | Cumulative BU overage per budget in the current period |
 | Accepted overshoot | Metering Service | BU charged after a budget was exhausted but before its flag was written |
 | Flag recompute latency | Metering Service | Histogram of recomputing and writing admission flags after an accounting pass |
@@ -1607,7 +1607,7 @@ The Metering Service does not include a built-in alert management system. All me
 The RHOAI UI can query the Metering Service metering APIs to display:
 
 - Consumption over time (BU spent per period, per tenant/user/group)
-- Budget utilization (remaining vs limit, with trend projection)
+- Budget utilization (spent vs the opening balance, with remaining, burn rate, and projected exhaustion — the fields of `GET /budgets/{id}/utilization`)
 - Top consumers (users or models by BU consumption)
 - Overage history (when and how often budgets were exceeded)
 
