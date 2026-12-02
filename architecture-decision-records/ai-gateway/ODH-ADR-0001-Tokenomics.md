@@ -564,7 +564,16 @@ Redis and Postgres serve different roles in the budget system:
 
 Redis holds only what the admission path needs, in a form that requires no budget logic to interpret. Configuration objects (policies, rates, budget definitions) are never stored there; they live in the durable backend behind the Metering Service.
 
-Postgres is the default durable backend because it is already supported and operated in RHOAI. For the usage ledger workload (append-only writes, time-range aggregation queries), Postgres is adequate at single-cluster scale — LLM inference throughput bounds the event rate to a level well within Postgres capabilities. Table partitioning by time range and BRIN indexes on timestamp columns keep query performance acceptable as the ledger grows.
+Postgres is the default durable backend because it is already supported and operated in RHOAI. For the usage ledger workload (append-only writes, time-range aggregation queries), Postgres is adequate at single-cluster scale — LLM inference throughput bounds the event rate to a level well within Postgres capabilities.
+
+**The ledger is not partitioned today.** The idempotency keys — `UNIQUE (tenant_id, event_id)` on `usage`, `UNIQUE (usage_id, budget_ref)` on `usage_charges` — are the dedup contract (see [Event Deduplication](#event-deduplication)), and PostgreSQL cannot enforce a unique constraint on a time-range-partitioned table unless the partition key is part of the constraint: each partition's index only sees its own rows, so the same key landing in two time slices would go unnoticed. The unpartitioned single table with global unique constraints is the simpler design and is adequate at current scale.
+
+**If partitioning is ever needed**, the dedup obligation moves to a separate marker table so the ledger can be time-range partitioned without unique constraints:
+
+- `usage_dedup (tenant_id, event_id)` — hash-partitioned on exactly its key columns, so the routing guarantees every insert attempt for a key lands in the same partition and the local unique index is authoritative. The settlement statement inserts into the marker first (`ON CONFLICT DO NOTHING`); the row's presence gates the ledger and charge inserts in the same statement, making settlement atomic per event — and making the per-charge marker unnecessary, since partial settlement can no longer occur (the overlapping-policies case is deduplicated within the statement's charge batch instead).
+- `usage` and `usage_charges` — time-range partitioned by timestamp (denormalized into charges), gaining partition pruning for windowed queries and retention via `DROP PARTITION`, carrying no unique constraints: the marker is the sole admission path, and the Metering Service is the sole writer.
+
+The marker table is write-only: nothing ever selects from it — its `ON CONFLICT` outcome is the only signal. Its cost is retention: it grows at event rate and cannot be time-pruned by `DROP PARTITION`, so old markers are removed by batch deletes once the collector's redelivery window has passed.
 
 However, if usage volume or analytical query complexity outgrows Postgres, a columnar store such as ClickHouse would be a natural successor for the usage ledger — it offers superior compression, faster aggregation over high-cardinality dimensions, and built-in time-series partitioning. The Metering Service implementation must abstract the storage layer behind an interface so that the durable backend can be replaced without affecting the rest of the system (admission flags, Redis balances, API contracts).
 
