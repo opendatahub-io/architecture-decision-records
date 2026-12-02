@@ -97,8 +97,8 @@ yet publicly specified.
    state, not an inactive queue. Never silently drop an explicitly requested queue or bypass platform admission policy.
 8. **API compatibility:** Use the pinned DP OpenAPI `1.4.0-dp` as the starting contract, and explicitly review any TP
    change. Add the cancel, pause, and resume operations below to the TP contract; the current DP page does not define
-   them. The current DP page documents project-qualified paths relative to `/api/v1`; confirm the pinned OpenAPI and
-   final API-owner approval before implementation. Use the training-job resource and identifier defined by the API
+   them. Retain the project-qualified paths relative to `/api/v1` and obtain final API-owner approval before
+   implementation. Use the training-job resource and identifier defined by the API
    contract; do not expose a RayJob-shaped public resource or identifier. The backend-neutral training-job identifier
    is used to look up the RayJob in the first, Ray backend.
 9. **Job controls:** Add cancel, pause, and resume actions to the TP API. Cancel stops execution while retaining the
@@ -163,6 +163,7 @@ sequenceDiagram
     participant RayHTTP as Ray Jobs API via protected Ray dashboard route
     Note over API,CF: Use CodeFlare only for operations it supports with the required behavior - use caller-token Kubernetes API calls for other operations
     Note over Gateway,API: Gateway adoption and TLS termination need Architecture Board confirmation - see Question 7
+    Note over Caller,API: Existing-job operations accept optional backend query parameter - omitted defaults to Ray in this TP
     Caller ->> Gateway: HTTPS request with caller bearer token
     Gateway ->> API: Forward request with caller token
     alt submit job
@@ -190,7 +191,7 @@ sequenceDiagram
             K8s -->> KubeRay: Resource updates accepted
         and caller observes the submitted job after 202
             loop while the caller wants updated status
-                Caller ->> Gateway: GET /api/v1/projects/{project}/training-jobs/{job_id} with bearer token
+                Caller ->> Gateway: GET /api/v1/projects/{project}/training-jobs/{job_id}?backend={backend} (optional)
                 Gateway ->> API: Forward GET with caller token
                 API ->> CF: Get RayJob details with caller token
                 CF ->> K8s: Caller-token GET RayJob
@@ -201,6 +202,8 @@ sequenceDiagram
             end
         end
     else list jobs
+        Caller ->> Gateway: GET /api/v1/projects/{project}/training-jobs?backend={backend} (optional)
+        Gateway ->> API: Forward GET with caller token
         Note over API,K8s: Return all RayJob resources in the requested project - no submitter filter
         API ->> K8s: Caller-token LIST RayJobs in the project
         K8s -->> API: RayJob resources visible to the caller
@@ -249,10 +252,14 @@ backend-neutral training-job identifier, regardless of which backend runs the jo
 value matches the RayJob name used for lookup.
 The pinned DP OpenAPI remains authoritative for request schemas and detailed response bodies.
 
-The TaaS API is designed to be backend-agnostic, with Ray as its first backend. Algorithm discovery reads Training Hub
-algorithms from the configured runtime image; job controls follow Ray/KubeRay behavior. Before adding another backend,
-define collision-free job identification and list/detail routing, backend-specific algorithm and schema resolution, and
-supported control semantics while preserving existing client behavior.
+The TaaS API uses backend-neutral training-job paths, with Ray as its first backend. Submission selects the backend
+through the request's `backend` field. Algorithm discovery and list, detail, log, and control operations accept an
+optional `backend` query parameter using the same values as the submission field. It selects the backend for those
+operations; in this TP, it defaults to `ray` when omitted. A job response identifies its selected backend. TaaS does
+not search all backends to resolve a job ID. Algorithm discovery reads Training Hub algorithms from the configured
+runtime image; job controls follow the selected backend's lifecycle.
+Before adding another backend, define backend-specific algorithm and schema resolution and supported control semantics
+while preserving existing client behavior.
 
 | Operation               | Path                                                  | Authorization and behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 |-------------------------|-------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -285,8 +292,8 @@ codes for cancel, pause, resume, and deletion in the TP OpenAPI review.
 ### Caller RBAC contract
 
 The API uses the caller's identity for SDK-backed Ray operations and sends direct Kubernetes operations with the
-caller's token. Kubernetes enforces RBAC on each Kubernetes request; any SAR preflight would only fail early and would
-not replace authorization by the SDK's downstream Ray API or by the Kubernetes API.
+caller's token. Kubernetes RBAC authorizes each Kubernetes request. TaaS does not perform a separate SAR preflight or
+maintain an endpoint-to-resource authorization policy.
 
 | API operation           | Required permission or scope                                                                                    | Enforcement                                                                                                        |
 |-------------------------|-----------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------|
@@ -377,16 +384,11 @@ detail to confirm with platform owners (Open Question 1). This does not add KFT 
 
 #### Multi-tenancy and authorization
 
-**Requirement:** Treat the OpenShift project/namespace named by `{project}` as the tenant. For Kubernetes operations,
-TaaS uses the caller's identity and Kubernetes RBAC authorizes each operation; TaaS does not maintain a separate
-endpoint-to-resource authorization policy. Whether to add a caller-identity SAR preflight solely for earlier errors is
-open. Non-Kubernetes operations still need an explicit authorization path. Algorithm discovery is currently the only
-non-Kubernetes endpoint and should be available to all API callers without project-specific authorization.
+**Requirement:** Treat the OpenShift project/namespace named by `{project}` as the tenant. Kubernetes RBAC authorizes
+each Kubernetes operation sent with the caller's identity. TaaS does not add a SAR preflight or maintain a separate
+endpoint-to-resource authorization policy. Algorithm discovery is the only non-Kubernetes endpoint and is available to
+all API callers without project-specific authorization.
 
-- **Authorization architecture — Architecture Board:** Kubernetes enforces RBAC on operations sent with the caller's
-  token. Should TaaS also use a caller-identity SAR preflight to fail earlier, despite the extra authorization request?
-  A SAR preflight would not replace authorization by the operation itself. The selected ingress is
-  `datascience-gateway`; Architecture Board confirmation, including TLS termination, is Open Question 7.
 - **Job visibility:** Callers with list access to `{project}` see all RayJobs there, regardless of submitter; TaaS lists
   RayJob resources through the Kubernetes API with the caller's token.
 - **Related resources:** Logs follow their RayJob in `{project}`. Model, dataset, and custom-code storage access uses
@@ -457,9 +459,8 @@ credentials are separate from the caller's OpenShift bearer token, which authori
 3. **RHOAI 3.7 API contract:** Confirm the Module CR name/kind/version and TaaS CRD mapping with the 3.7 platform
    owners. The module ADR specifies the module API group and requires a beta version for TP; the concrete TaaS CRD is
    not specified by public 3.7 docs.
-4. **Component and API names:** Confirm the public component/CRD name and whether the project-qualified DP paths remain
-   the TP contract. Avoid collisions with Training Hub, Trainer's Training API terminology, and the existing
-   `training-service` repository/name.
+4. **Component and API names:** Confirm the public component/CRD name. Avoid collisions with Training Hub, Trainer's
+   Training API terminology, and the existing `training-service` repository/name.
 5. **Custom training code submission:** Confirm the recommended packaged-code reference from a
     project-authorized PVC or S3-compatible object, including immutable version/digest, entrypoint, S3 Connection
     reference, and runtime retrieval. Decide whether a user-built container image is also supported. Inline source is
