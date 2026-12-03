@@ -211,6 +211,44 @@ At the gateway level, each gateway serves exactly one tenant. The Praxis read cr
 | Postgres | All tables include a tenant ID column |
 
 
+#### Management Plane: Installation and Per-Tenant Enablement
+
+Three things are often conflated here and are kept separate: installing the Metering Service, configuring a gateway to enforce admission, and managing budgets.
+
+##### Installation
+
+The Metering Service is a sub-component of the AI Gateway module. The ODH operator installs a single module operator for the AI Gateway (`ai-gateway-operator`), which deploys the Metering Service; there is no separate module or operator for it. It is enabled through the DataScienceCluster:
+
+```yaml
+spec:
+  components:
+    aigateway:
+      managementState: Managed
+      metering:
+        managementState: Managed   # default: Removed
+```
+
+The service runs as one shared instance in the infrastructure namespace (soft multi-tenancy, as described above). It depends on **external** Postgres and Redis endpoints supplied through secrets; neither is deployed as an operand by the operator. Setting the component to `Removed` removes the Deployment and its configuration but leaves the external stores and the usage ledger intact, so re-enabling resumes from the durable state.
+
+##### Per-tenant enablement
+
+Installing the service does not enforce anything. A tenant opts in through its `MaasTenantConfig`, using the same mechanism that selects the payload-processing dataplane — `maas.opendatahub.io/payload-processing-type` lives on `MaasTenantConfig`, not on `AITenant`. The `ai-gateway-controller` reads the toggle while reconciling the tenant and configures that tenant's Praxis deployment accordingly.
+
+##### Gateway configuration
+
+For an enabled tenant, the `ai-gateway-controller` owns two pieces of Praxis configuration:
+
+1. **Admission filter block.** It renders the admission filter into the per-tenant Praxis configuration: the tenant identifier, the fail-open/fail-closed choice, a timeout, and the path to the Redis URL file. The filter implementation belongs to Praxis (it links the admission crate); the controller supplies only configuration. The block is part of the rendered chain hash, so changing it rolls the Praxis pods.
+2. **Read-only Redis credential.** The controller projects the per-tenant credential secret into the Praxis pod read-only and references the mounted file from the filter configuration. The controller never reads the secret value, and the credential may only access `ai-metering:{tenant}:admit:*`.
+
+##### Tenant identifier
+
+The identifier used in Redis keys and in the filter configuration is the **tenant namespace** — the `AITenant`'s `status.tenantNamespace`, which is also the `service.namespace` attribute on the usage logs. It must be non-empty for every tenant, including the default tenant; an empty identifier would collapse all tenants into one key namespace.
+
+##### What the controller does not do
+
+The `ai-gateway-controller` does not create budgets, rates, or policies, does not compute flags, and does not create Redis ACL users. Budget objects are managed through the Metering Service API; per-tenant ACL provisioning is an open question below.
+
 ### Budget object model
 
 The budget domain is modeled with three objects: **Rate**, **Budget**, and **BudgetPolicy**.
@@ -1621,6 +1659,8 @@ The RHOAI UI can query the Metering Service metering APIs to display:
 | 3 | **Redis persistence strategy** | Flags are derived and recoverable by recompute, but balances are not: rebuilding them requires replaying the ledger. Should balance counters survive a Redis restart via AOF, or is recompute-from-Postgres acceptable? |
 | 4 | **Flag staleness budget** | If the Metering Service stalls or loses Redis, flags freeze at their last values and admission keeps serving them. How long is stale-but-serving acceptable, and should Praxis treat an unexpectedly old flag as unknown rather than authoritative? |
 | 5 | **BudgetPolicy ↔ MaaSSubscription relationship** | Should a BudgetPolicy reference a MaaSSubscription? Currently, policies bind a subject to a budget and rate, but there is no explicit link to the subscription that governs the subject's access. A reference could enable subscription-scoped budget enforcement and usage visibility per subscription, but it introduces a dependency on the control plane's subscription model |
+| 6 | **Per-tenant Redis credential provisioning** | The admission path requires a read-only credential scoped to `ai-metering:{tenant}:admit:*`, but no component creates Redis ACL users today. Options: an admin API on the Metering Service, install-time provisioning by the platform operator, or a shared read-only credential (rejected — it removes the tenant boundary, since the crate trusts the identity's tenant). Rotation ownership must be decided together with creation |
+| 7 | **Enablement surface** | Should per-tenant metering be an annotation on `MaasTenantConfig` (no CRD change; mirrors `payload-processing-type`) or a typed field such as `spec.metering` (discoverable and validated, but requires a CRD change in `models-as-a-service`)? Either way the `ai-gateway-controller` and the tenant configuration must agree on one source |
 
 
 ## Alternatives
