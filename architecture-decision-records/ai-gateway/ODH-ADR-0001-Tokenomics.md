@@ -215,9 +215,24 @@ At the gateway level, each gateway serves exactly one tenant. The Praxis read cr
 
 Three things are kept separate here: installing the Metering Service, configuring a gateway to enforce admission, and managing budgets.
 
-The Metering Service is a sub-component of the AI Gateway module. The ODH operator installs a single module operator for the AI Gateway (`ai-gateway-operator`, AGO), which deploys the Metering Service; it is not a separate module or operator. The install-time toggle, its default, and its exact location are an open question (see [Open Questions](#open-questions)). The service runs as one shared instance in the infrastructure namespace, as described in [Multi-Tenancy](#multi-tenancy), and depends on external Postgres and Redis endpoints supplied through secrets; neither is deployed as an operand.
+The Metering Service is a sub-component of the AI Gateway module. The ODH operator installs a single module operator for the AI Gateway (`ai-gateway-operator`, AGO), which deploys the Metering Service; it is not a separate module or operator. The service runs as one **shared** instance in the infrastructure namespace, as described in [Multi-Tenancy](#multi-tenancy). It uses one **shared Redis instance** — tenancy is enforced by the key prefix (`ai-metering:{tenant}:…`) and per-tenant read-only ACL credentials, not by separate Redis deployments — and an external Postgres instance. Neither is deployed as an operand. Whether the sub-component is enabled by default is an open question (see [Open Questions](#open-questions)).
 
-Installing the service does not enforce anything, and budget objects are not Kubernetes resources — they are managed through the Metering Service API. A tenant opts in through its `MaasTenantConfig`, the same object that carries the payload-processing selection. For an opted-in tenant, the `ai-gateway-controller` configures that tenant's Praxis deployment:
+##### Enablement
+
+Metering is enabled at two levels. At the platform level it is a sub-component of the AI Gateway component in the DataScienceCluster:
+
+```yaml
+spec:
+  components:
+    aigateway:
+      managementState: Managed
+      metering:
+        managementState: Managed
+```
+
+The ODH operator propagates that field into the AI Gateway module CR (`AIGateway.spec.metering`), and the `ai-gateway-operator` deploys or removes the Metering Service accordingly.
+
+Installing the service does not enforce anything, and budget objects are not Kubernetes resources — they are managed through the Metering Service API. A tenant opts in through its `MaasTenantConfig`, the same object that carries the tenant's payload-processing selection. Opt-in is per tenant because enabling metering changes request behavior — a request can now be denied when a budget is exhausted, and the tenant's gateway gains a Redis dependency — so it is not implied by installation. For an opted-in tenant, the `ai-gateway-controller` configures that tenant's Praxis deployment:
 
 - **Admission configuration.** It supplies the admission filter's configuration — tenant identifier, fail-open/fail-closed choice, and timeout — while the filter implementation and the read path belong to Praxis through the admission crate. This is configuration only; the controller does not compute or cache admission state.
 - **Read-only credential.** It makes the tenant's read-only Redis credential available to Praxis, scoped as described in [Multi-Tenancy](#multi-tenancy).
@@ -230,7 +245,7 @@ The controller does not create budgets, rates, or policies, does not compute fla
 |---|---|---|---|
 | ODH operator | Cluster operator | Exposes the enablement toggle and creates the AI Gateway module CR | Deploy the Metering Service directly |
 | `ai-gateway-operator` (AGO) | Module operator | Deploys the Metering Service (Deployment, Service, configuration) and reports its readiness | Render Praxis configuration or touch admission state |
-| `ai-gateway-controller` (AGC) | Per-tenant data-plane controller | Renders the admission configuration into the tenant's Praxis deployment and makes the read-only Redis credential available | Deploy the Metering Service, compute flags, or manage budgets |
+| `ai-gateway-controller` (AGC) | Controller — single, cluster-wide | Reconciles tenant configuration objects and renders each tenant's admission configuration into that tenant's Praxis deployment; makes the read-only Redis credential available | Deploy the Metering Service, compute flags, or manage budgets |
 | Metering Service | Shared service | Owns budgets, accounting, and admission flag computation; the only writer of Redis | Read requests or make admission decisions |
 
 ### Budget object model
@@ -1644,9 +1659,9 @@ The RHOAI UI can query the Metering Service metering APIs to display:
 | 4 | **Flag staleness budget** | If the Metering Service stalls or loses Redis, flags freeze at their last values and admission keeps serving them. How long is stale-but-serving acceptable, and should Praxis treat an unexpectedly old flag as unknown rather than authoritative? |
 | 5 | **BudgetPolicy ↔ MaaSSubscription relationship** | Should a BudgetPolicy reference a MaaSSubscription? Currently, policies bind a subject to a budget and rate, but there is no explicit link to the subscription that governs the subject's access. A reference could enable subscription-scoped budget enforcement and usage visibility per subscription, but it introduces a dependency on the control plane's subscription model |
 | 6 | **Per-tenant Redis credential provisioning** | The admission path requires a read-only credential scoped to `ai-metering:{tenant}:admit:*`, but no component creates Redis ACL users today. Options: an admin API on the Metering Service, install-time provisioning by the platform operator, or a shared read-only credential (rejected — it removes the tenant boundary, since the crate trusts the identity's tenant). Rotation ownership must be decided together with creation |
-| 7 | **Per-tenant enablement surface** | Should per-tenant metering be an annotation on `MaasTenantConfig` (no CRD change; mirrors `payload-processing-type`) or a typed field such as `spec.metering` (discoverable and validated, but requires a CRD change in `models-as-a-service`)? Either way the `ai-gateway-controller` and the tenant configuration must agree on one source |
+| 7 | **Per-tenant enablement surface** | Should per-tenant metering be an annotation on `MaasTenantConfig` (no CRD change; mirrors `payload-processing-type`) or a typed field such as `spec.metering` (discoverable and validated, but requires a CRD change in `models-as-a-service`)? Alternatively, should metering apply to every Praxis tenant once the service is installed, removing the per-tenant switch entirely? The trade-off: a per-tenant switch makes the behavior change from unmetered to enforceable explicit; a global switch is simpler to operate but can deny traffic for tenants that never asked for budgets |
 | 8 | **Tenant identifier source** | The key layout and the admission filter need one tenant string. Usage telemetry carries the tenant namespace as `service.namespace`, while the examples in this document use short tenant IDs such as `acme-corp`. Which is authoritative, and how is the default tenant represented? The value must be non-empty and identical in the Redis key prefix, the event's `identity.tenant`, and the filter configuration |
-| 9 | **Install-time toggle and default** | Should metering be a sub-component toggle under the AI Gateway component in the DataScienceCluster, or installed whenever the AI Gateway module is installed? If a toggle, what is its default and exact field path? This changes upgrade behavior: a default-on component adds a service — and its external Postgres/Redis prerequisites — to every existing installation |
+| 9 | **Install-time default and upgrade behavior** | What is the default for the `aigateway.metering` sub-component, and what does an upgrade do to existing installations? A default-on component adds a service — and its external Postgres/Redis prerequisites — to every installation; a default-off component leaves metering unavailable until explicitly enabled |
 
 
 ## Alternatives
