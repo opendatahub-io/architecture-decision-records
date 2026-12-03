@@ -215,7 +215,7 @@ At the gateway level, each gateway serves exactly one tenant. The Praxis read cr
 
 Three things are kept separate here: installing the Metering Service, configuring a gateway to enforce admission, and managing budgets.
 
-The Metering Service is a sub-component of the AI Gateway module. The ODH operator installs a single module operator for the AI Gateway, which deploys the Metering Service; it is not a separate module or operator. The install-time toggle, its default, and its exact location are an open question (see [Open Questions](#open-questions)). The service runs as one shared instance in the infrastructure namespace, as described in [Multi-Tenancy](#multi-tenancy), and depends on external Postgres and Redis endpoints supplied through secrets; neither is deployed as an operand.
+The Metering Service is a sub-component of the AI Gateway module. The ODH operator installs a single module operator for the AI Gateway (`ai-gateway-operator`, AGO), which deploys the Metering Service; it is not a separate module or operator. The install-time toggle, its default, and its exact location are an open question (see [Open Questions](#open-questions)). The service runs as one shared instance in the infrastructure namespace, as described in [Multi-Tenancy](#multi-tenancy), and depends on external Postgres and Redis endpoints supplied through secrets; neither is deployed as an operand.
 
 Installing the service does not enforce anything, and budget objects are not Kubernetes resources — they are managed through the Metering Service API. A tenant opts in through its `MaasTenantConfig`, the same object that carries the payload-processing selection. For an opted-in tenant, the `ai-gateway-controller` configures that tenant's Praxis deployment:
 
@@ -223,6 +223,15 @@ Installing the service does not enforce anything, and budget objects are not Kub
 - **Read-only credential.** It makes the tenant's read-only Redis credential available to Praxis, scoped as described in [Multi-Tenancy](#multi-tenancy).
 
 The controller does not create budgets, rates, or policies, does not compute flags, and does not create Redis credentials. Budget management and credential provisioning are open questions below.
+
+##### Responsibilities
+
+| Component | Layer | Responsibility | Does not |
+|---|---|---|---|
+| ODH operator | Cluster operator | Exposes the enablement toggle and creates the AI Gateway module CR | Deploy the Metering Service directly |
+| `ai-gateway-operator` (AGO) | Module operator | Deploys the Metering Service (Deployment, Service, configuration) and reports its readiness | Render Praxis configuration or touch admission state |
+| `ai-gateway-controller` (AGC) | Per-tenant data-plane controller | Renders the admission configuration into the tenant's Praxis deployment and makes the read-only Redis credential available | Deploy the Metering Service, compute flags, or manage budgets |
+| Metering Service | Shared service | Owns budgets, accounting, and admission flag computation; the only writer of Redis | Read requests or make admission decisions |
 
 ### Budget object model
 
