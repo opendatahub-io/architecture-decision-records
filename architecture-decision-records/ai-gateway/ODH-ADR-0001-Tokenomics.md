@@ -97,7 +97,7 @@ Notes:
 - The Praxis pod runs Praxis and the OTEL Collector; no budget component runs alongside the proxy.
 - Praxis is the PEP (Policy Enforcement Point), and its entire budget input is an admission flag maintained in Redis by the Metering Service. Policy resolution, rate matching, cost computation, balance updates, and period renewal all happen in the Metering Service.
 - Praxis reads that flag through a crate published by the Metering Service. The crate owns the Redis key layout, value encoding, and key escaping, so no Praxis code names a key, and a layout change does not require a Praxis release.
-- Redis/Valkey holds the admission flags Praxis reads, plus the balance counters the Metering Service derives those flags from. The Metering Service is the only writer; Praxis holds a read-only credential. Configuration objects (policies, rates, budget definitions) are never stored in Redis.
+- Redis/Valkey holds the admission flags Praxis reads, plus the balance counters the Metering Service derives those flags from. The Metering Service is the only writer; Praxis reads with a shared read-only credential. Configuration objects (policies, rates, budget definitions) are never stored in Redis.
 - Accounting is asynchronous: Praxis emits a usage event after the response, and the Metering Service prices and persists it. Enforcement therefore reflects state as of the last accounted event rather than the current request (see [Admission Contract](#admission-contract)).
 - To limit the number of dependencies, this proposal does not assume the existence of a pub/sub system such as Kafka. However, adding one later can be considered as a mechanism to control back pressure and provide ordering for deduplication. The OTEL Collector could also be a candidate for deduplication, but this ADR does not prescribe an OTEL Collector design. We assume that an existing OTEL Collector is used and that it is at least capable of receiving the usage events and propagating them to both the SoR as OTEL logs and to the Metering Service as CloudEvents.
 
@@ -201,13 +201,13 @@ Consumption data is the only accounting input. Praxis emits an OTEL Log after ea
 
 The Metering Service is a single shared instance serving all tenants (soft multi-tenancy). All data is tenant-scoped and every management API request must carry the `X-Tenant` header to identify which tenant's budgets, rates, or policies are being managed.
 
-At the gateway level, each gateway serves exactly one tenant. The Praxis read credential is scoped to that tenant: it can read only `ai-metering:{tenant}:admit:*` and nothing else. Because Praxis never writes budget state, the data-plane identity is read-only, which makes cross-tenant tampering a configuration error rather than an exploitable path.
+At the gateway level, each gateway serves exactly one tenant, but Redis tenancy is **soft**: all tenants share one Redis instance and every proxy uses the same read-only credential. Isolation comes from the keys themselves — every key carries the tenant ID, and a gateway reads only the admission keys for the tenant it serves. Because the shared credential cannot write, a compromised Praxis pod cannot alter admission state; it could read another tenant's flags by constructing that tenant's keys, which is the accepted trade-off of soft tenancy. Per-tenant ACLs can be layered on later without changing the key layout.
 
 | Component | Tenancy model |
 |---|---|
 | Metering Service (central) | Single instance, soft multi-tenancy. All API calls scoped by `X-Tenant` header |
-| Gateway (Praxis) | One tenant per gateway. Holds a read-only Redis credential limited to that tenant's `ai-metering:{tenant}:admit:*` keys |
-| Redis | Keys namespaced by tenant ID, with per-tenant ACLs scoping which keys each credential may touch |
+| Gateway (Praxis) | One tenant per gateway. Reads with the shared read-only Redis credential and reads only its own tenant's `ai-metering:{tenant}:admit:*` keys |
+| Redis | One shared instance. Keys namespaced by tenant ID; tenancy is soft — discrimination lives in the keys, not in per-tenant deployments or ACLs |
 | Postgres | All tables include a tenant ID column |
 
 
@@ -215,7 +215,7 @@ At the gateway level, each gateway serves exactly one tenant. The Praxis read cr
 
 Three things are kept separate here: installing the Metering Service, configuring a gateway to enforce admission, and managing budgets.
 
-The Metering Service is a sub-component of the AI Gateway module. The ODH operator installs a single module operator for the AI Gateway (`ai-gateway-operator`, AGO), which deploys the Metering Service; it is not a separate module or operator. The service runs as one **shared** instance in the infrastructure namespace, as described in [Multi-Tenancy](#multi-tenancy). It uses one **shared Redis instance** — tenancy is enforced by the key prefix (`ai-metering:{tenant}:…`) and per-tenant read-only ACL credentials, not by separate Redis deployments — and a Postgres durable backend. The Redis endpoint is supplied by configuration; how that instance is provisioned and operated is outside the scope of this decision. Whether the sub-component is enabled by default is an open question (see [Open Questions](#open-questions)).
+The Metering Service is a sub-component of the AI Gateway module. The ODH operator installs a single module operator for the AI Gateway (`ai-gateway-operator`, AGO), which deploys the Metering Service; it is not a separate module or operator. The service runs as one **shared** instance in the infrastructure namespace, as described in [Multi-Tenancy](#multi-tenancy). It uses one **shared Redis instance** — tenancy is enforced by the key prefix (`ai-metering:{tenant}:…`) with shared Redis secrets, not by separate Redis deployments — and a Postgres durable backend. The Redis endpoint is supplied by configuration; how that instance is provisioned and operated is outside the scope of this decision. Whether the sub-component is enabled by default is an open question (see [Open Questions](#open-questions)).
 
 ##### Enablement
 
@@ -235,9 +235,9 @@ The ODH operator propagates that field into the AI Gateway module CR (`AIGateway
 Installing the service enables metering for **every** Praxis tenant; there is no per-tenant installation step. Metering changes request behavior — a request can be denied when a budget is exhausted — and gives each tenant's gateway a Redis dependency, so the decision belongs to the installation, not to individual tenants. Budget objects are not Kubernetes resources: they are managed through the Metering Service API. For each tenant, the `ai-gateway-controller` configures that tenant's Praxis deployment:
 
 - **Admission configuration.** It supplies the admission filter's configuration — tenant identifier, fail-open/fail-closed choice, and timeout — while the filter implementation and the read path belong to Praxis through the admission crate. This is configuration only; the controller does not compute or cache admission state.
-- **Read-only credential.** It makes the tenant's read-only Redis credential available to Praxis, scoped as described in [Multi-Tenancy](#multi-tenancy). The Redis endpoint URL is shared across tenants; only the credential is per tenant.
+- **Redis secret.** It mounts the shared read-only Redis secret — endpoint and credential — into the tenant's Praxis deployment. The secret is identical for every tenant and points at the single shared Redis instance; tenancy discrimination lives in the keys, as described in [Multi-Tenancy](#multi-tenancy).
 
-The controller does not create budgets, rates, or policies, does not compute flags, and does not create Redis credentials. Budget management and credential provisioning are open questions below.
+The controller does not create budgets, rates, or policies, does not compute flags, and does not create Redis secrets. Budget management and credential provisioning are open questions below.
 
 ##### Responsibilities
 
@@ -245,7 +245,7 @@ The controller does not create budgets, rates, or policies, does not compute fla
 |---|---|---|---|
 | ODH operator | Cluster operator | Exposes the enablement toggle and creates the AI Gateway module CR | Deploy the Metering Service directly |
 | `ai-gateway-operator` (AGO) | Module operator | Deploys the Metering Service (Deployment, Service, configuration) and reports its readiness | Render Praxis configuration or touch admission state |
-| `ai-gateway-controller` (AGC) | Controller — single, cluster-wide | Reconciles tenant configuration objects and renders each tenant's admission configuration into that tenant's Praxis deployment; makes the read-only Redis credential available | Deploy the Metering Service, compute flags, or manage budgets |
+| `ai-gateway-controller` (AGC) | Controller — single, cluster-wide | Reconciles tenant configuration objects and renders each tenant's admission configuration into that tenant's Praxis deployment; mounts the shared read-only Redis secret | Deploy the Metering Service, compute flags, or manage budgets |
 | Metering Service | Shared service | Owns budgets, accounting, and admission flag computation; the only writer of Redis | Read requests or make admission decisions |
 
 ### Budget object model
@@ -1300,7 +1300,7 @@ Usage queries aggregate over events: requests count `usage` rows (not charge row
 
 #### Redis/Valkey
 
-Redis holds derived state only. Configuration objects (policies, rates, budget definitions) are not stored there — they live behind the Metering Service. All keys carry the `ai-metering:` prefix — it namespaces the Metering Service's keys within a potentially shared Redis, so they can never collide with (or be addressed by) other components using the same instance. Within that prefix, keys are further namespaced by tenant ID and protected by per-tenant ACLs.
+Redis holds derived state only. Configuration objects (policies, rates, budget definitions) are not stored there — they live behind the Metering Service. All keys carry the `ai-metering:` prefix — it namespaces the Metering Service's keys within a potentially shared Redis, so they can never collide with (or be addressed by) other components using the same instance. Within that prefix, keys are further namespaced by tenant ID. Redis tenancy is soft: proxies and the Metering Service use shared secrets, and the tenant ID embedded in every key is what keeps their records apart.
 
 The layout below is owned by the admission crate. It is documented here for operators; it is not a contract Praxis depends on, and it can change in a compatible crate release.
 
@@ -1658,7 +1658,7 @@ The RHOAI UI can query the Metering Service metering APIs to display:
 | 3 | **Redis persistence strategy** | Flags are derived and recoverable by recompute, but balances are not: rebuilding them requires replaying the ledger. Should balance counters survive a Redis restart via AOF, or is recompute-from-Postgres acceptable? |
 | 4 | **Flag staleness budget** | If the Metering Service stalls or loses Redis, flags freeze at their last values and admission keeps serving them. How long is stale-but-serving acceptable, and should Praxis treat an unexpectedly old flag as unknown rather than authoritative? |
 | 5 | **BudgetPolicy ↔ MaaSSubscription relationship** | Should a BudgetPolicy reference a MaaSSubscription? Currently, policies bind a subject to a budget and rate, but there is no explicit link to the subscription that governs the subject's access. A reference could enable subscription-scoped budget enforcement and usage visibility per subscription, but it introduces a dependency on the control plane's subscription model |
-| 6 | **Redis credential ownership** | **Decided: per-tenant read-only ACL user**, scoped to `~ai-metering:{tenant}:admit:*`, with one shared Redis endpoint URL; the ACL enforces "one gateway = one tenant". **Open: who creates and rotates these users** (Metering Service admin API vs install-time provisioning). The Service keeps its single read/write credential; Praxis never writes. |
+| 6 | **Redis credential ownership** | **Decided: shared secrets.** The Metering Service uses one shared read/write secret; every proxy uses one shared read-only secret. There are no per-tenant Redis users — tenancy is soft and discrimination happens in the key layout (`ai-metering:{tenant}:…`). **Open: who creates and rotates the two shared secrets** (Metering Service admin API vs install-time provisioning). |
 | 7 | **Metering enablement model** | **Decided: global.** Metering applies to every Praxis tenant once the service is installed — customers need no extra installation step. There is no per-tenant opt-in switch. Per-tenant annotations may override only failure policy and timeout. Revisit only if a per-tenant toggle becomes necessary. |
 | 8 | **Tenant identifier source** | The key layout and the admission filter need one tenant string. Usage telemetry carries the tenant namespace as `service.namespace`, while the examples in this document use short tenant IDs such as `acme-corp`. Which is authoritative, and how is the default tenant represented? The value must be non-empty and identical in the Redis key prefix, the event's `identity.tenant`, and the filter configuration |
 | 9 | **Install-time default and upgrade behavior** | What is the default for the `aigateway.metering` sub-component, and what does an upgrade do to existing installations? A default-on component adds a service — and its external Postgres/Redis prerequisites — to every installation; a default-off component leaves metering unavailable until explicitly enabled |
@@ -1700,7 +1700,7 @@ The hybrid approach uses each store for what it does best: Redis for the admissi
 
 All communication between components happens exclusively within the Kubernetes cluster network over TLS:
 
-- **Praxis → Redis** (read admission flags) — in-cluster only, read-only credential
+- **Praxis → Redis** (read admission flags) — in-cluster only, shared read-only secret
 - **Metering Service → Redis** (balance and flag writes) — in-cluster only
 - **OTEL Collector → Metering Service** (CloudEvent ingestion) — in-cluster only, never exposed publicly
 
@@ -1708,11 +1708,11 @@ Praxis makes no localhost calls and has no budget component beside it; the only 
 
 ### Service-to-Service Authentication
 
-Calls to the Metering Service authenticate with Kubernetes ServiceAccounts and projected ServiceAccount tokens (bound tokens with audience and expiry), validated by the receiving component through the Kubernetes TokenReview API. Redis uses its own ACL credentials instead of Kubernetes identity, described below.
+Calls to the Metering Service authenticate with Kubernetes ServiceAccounts and projected ServiceAccount tokens (bound tokens with audience and expiry), validated by the receiving component through the Kubernetes TokenReview API. Redis uses shared, role-scoped credentials instead of Kubernetes identity, described below.
 
 Authorization is enforced via RBAC on the virtual resources defined in [Authentication and Authorization](#authentication-and-authorization): `usage-ingest` (CloudEvent submission, held by the OTEL Collector's ServiceAccount), `rates`, `budgets`, `budget-policy`, and `usage`. The AI Gateway Controller creates the appropriate RoleBindings when it provisions a gateway.
 
-Redis credentials are per tenant and per role: the gateway's ServiceAccount gets a read-only user scoped to `ai-metering:{tenant}:admit:*`, and only the Metering Service gets a user that can write balances and flags.
+Redis credentials are shared and role-scoped: every gateway mounts the same read-only secret, which can read admission flags but not write them, and only the Metering Service holds the shared read/write secret that writes balances and flags.
 
 ### CloudEvent Tenant Binding
 
@@ -1724,7 +1724,7 @@ All management API requests require the `X-Tenant` header. The Metering Service 
 
 `GET /api/v1/usage/me` is the exception: it performs no authorization, so `X-Tenant` is not SAR-validated there. It is trusted because it arrives through the Praxis proxy, which serves exactly one tenant (see [Authentication and Authorization](#authentication-and-authorization)).
 
-At the data plane level, tenant isolation is enforced by Redis ACLs rather than by key naming alone: each gateway's credential can only touch its own `ai-metering:{tenant}:admit:*` keys, and the pattern is fixed per credential rather than supplied by the request. A compromised Praxis pod therefore cannot read or alter another tenant's admission state.
+At the data plane level, tenant isolation is **soft**: the tenant ID is part of every key, and each gateway reads the admission keys for the tenant it serves. The shared credential is read-only, so a compromised Praxis pod cannot alter admission state; it could, however, read another tenant's admission flags by constructing that tenant's keys. This is accepted for the initial design — flags reveal budget exhaustion, not usage records or configuration — and hardening to per-tenant ACLs later is compatible with the key layout.
 
 ### PII in Identity Fields
 
@@ -1741,9 +1741,9 @@ Operators should ensure that Redis persistence files (RDB snapshots, AOF logs) a
 
 ### Redis Data Security
 
-Redis holds admission flags and balance counters. Key names embed identity information (user names, group names) as described above. It does not store configuration objects or usage records. Configure TLS for in-transit encryption, per-tenant credentials, read-only access for gateways, write access only for the Metering Service, and network policies that admit just those two clients.
+Redis holds admission flags and balance counters. Key names embed identity information (user names, group names) as described above. It does not store configuration objects or usage records. Configure TLS for in-transit encryption, shared read-only credentials for gateways, a shared read/write credential held only by the Metering Service, and network policies that admit just those two clients.
 
-Hashing identity names in key segments (similar to the resource hash) is an alternative that would remove plaintext identity data from Redis. However, it has drawbacks: opaque keys make operator debugging significantly harder (`SCAN` output becomes unreadable without a reverse lookup), incident response requires an additional mapping step to identify affected users, and both the crate and the Metering Service must agree on the hash function for identity names in addition to the resource hash. The default design uses plaintext identity names for operational clarity and relies on Redis ACLs, TLS, and network policies for data protection.
+Hashing identity names in key segments (similar to the resource hash) is an alternative that would remove plaintext identity data from Redis. However, it has drawbacks: opaque keys make operator debugging significantly harder (`SCAN` output becomes unreadable without a reverse lookup), incident response requires an additional mapping step to identify affected users, and both the crate and the Metering Service must agree on the hash function for identity names in addition to the resource hash. The default design uses plaintext identity names for operational clarity and relies on tenant-qualified key names, shared role-scoped secrets, TLS, and network policies for data protection.
 
 ## Implementation notes
 
