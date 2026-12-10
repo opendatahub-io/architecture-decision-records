@@ -494,11 +494,23 @@ The `identity` object contains the full context needed for both admission and po
 | Field | Source | Description |
 |---|---|---|
 | `user` | Authentication token / headers | The authenticated user identity |
-| `groups` | SelfTokenReview or OIDC token claims | Groups the user belongs to. Only known at request time — not available at policy creation time |
+| `groups` | SelfTokenReview or OIDC token claims | Groups the user belongs to. Plain names as received from the token — not qualified (see [Group and Organization Scoping](#group-and-organization-scoping)). Only known at request time — not available at policy creation time |
 | `organization` | SelfTokenReview or OIDC token claims | Organization the user belongs to. Only known at request time |
 | `tenant` | Gateway configuration | The tenant served by this gateway. Fixed per gateway — not resolved per request |
 
 Identity resolution happens entirely within Praxis. Praxis passes the resolved identities to the admission read, and the Metering Service receives the same identities inside the usage event; neither component performs authentication or identity lookup on the other's behalf. The read set is the identity set combined with the requested resource: one flag per (user, resource), (group, resource), (organization, resource), and (tenant, resource) carried by the request.
+
+#### Group and Organization Scoping
+
+Group names arrive unqualified on the wire (the OIDC `groups` claim carries plain names such as `ai-grid-users`). In the AI Grid shared-OIDC model ([ODH-ADR-MS-0007](../model-serving/ODH-ADR-MS-0007-ai-grid-shared-oidc-identity-contract.md)), each token carries exactly one `org_id` and all groups in that token belong to that organization. The identity object carries the organization as a separate first-class field alongside the groups, so group names do not need to be qualified — the organization dimension already disambiguates at the identity level.
+
+The Metering Service uses the full identity tuple (user, groups, organization, tenant) for policy matching and accounting, so it never confuses groups across organizations. At the Redis key level, admission flags for groups qualify the name with the organization when one is present: `ai-metering:{tenant}:admit:group:{org}/{name}:{resource_hash}`. This prevents two organizations under the same tenant that define a group with the same name (e.g., `data-scientists`) from sharing a flag. The crate already receives the full identity including the organization, so it constructs the qualified key automatically. In vanilla RHOAI deployments without AI Grid organizations, the organization is absent and the key uses the plain group name: `ai-metering:{tenant}:admit:group:{name}:{resource_hash}`.
+
+> **Note:** MaaS qualifies groups internally to `org_id/group_name` at the maas-api level for subscription authorization ([ODH-ADR-MS-0007 § Group claim](../model-serving/ODH-ADR-MS-0007-ai-grid-shared-oidc-identity-contract.md)). The Metering Service does not adopt this convention — it keeps group names plain in the identity object and scopes them structurally via the organization field and the Redis key layout.
+
+#### Relationship to MaaSAuthPolicy.spec.meteringMetadata.organizationId
+
+The pre-AI-Grid `MaaSAuthPolicy.spec.meteringMetadata.organizationId` field was a static annotation for metering attribution — set once per auth policy, not resolved from the request identity. In this proposal, the organization is a first-class identity dimension resolved at request time from OIDC claims (`org_id`), carried in the identity object, and used for both admission and accounting. The old static field is superseded: existing configurations that set `organizationId` will need to be migrated to the new identity-based model, where the organization is part of the BudgetPolicy subject rather than a metering annotation on the auth policy.
 
 The fact that group and organization membership is only known at request time has implications for policy validation and ambiguity resolution (see [Validation Rules](#validation-rules)).
 
@@ -743,6 +755,8 @@ Returns aggregated usage data with flexible grouping and time bucketing. All res
 | `cluster` | string | Filter by cluster. Reserved for future.|
 
 The `group_by` dimensions correspond to the dynamic resource keys in the rate tables. New dimensions (e.g., `tool`, `capability`) work without API changes since resource keys are stored as JSONB.
+
+When `group_by` includes `group`, the API implicitly includes `org` as a grouping dimension so that same-named groups from different organizations are not mixed. Each result row carries both the organization and the group name. If the caller also passes the `org` filter, only one organization's groups appear and the implicit grouping is redundant but harmless.
 
 **Response structure:**
 
@@ -1381,13 +1395,13 @@ MGET ai-metering:acme-corp:admit:user:alice:7f2d08e5a3c914b6       → "allow"
 
 Fold most restrictively → **over**. Request is forwarded with `x-praxis-over-budget: true`. Alice's own budget has capacity, but her requests also charge the tenant-wide budget, which is in soft overage — so the request is admitted and the over-budget signal is set.
 
-**What happens when Bob (no personal policy, member of `data-science` group) requests `claude-sonnet-5-5`:**
+**What happens when Bob (no personal policy, member of `data-science` group in org `research`) requests `claude-sonnet-5-5`:**
 
 The crate computes `resource_hash = e4a1b7c3d9f20816` and reads bob's identity flags in one bulk get:
 
 ```
-MGET ai-metering:acme-corp:admit:user:bob:e4a1b7c3d9f20816              → (nil)
-     ai-metering:acme-corp:admit:group:data-science:e4a1b7c3d9f20816    → (nil)
+MGET ai-metering:acme-corp:admit:user:bob:e4a1b7c3d9f20816                      → (nil)
+     ai-metering:acme-corp:admit:group:research/data-science:e4a1b7c3d9f20816    → (nil)
      ai-metering:acme-corp:admit:organization:research:e4a1b7c3d9f20816 → (nil)
      ai-metering:acme-corp:admit:tenant:acme-corp:e4a1b7c3d9f20816      → "over"
 ```
@@ -1734,7 +1748,7 @@ Identity data (user names, group names, organization names, tenant IDs) flows th
 |---|---|---|
 | Postgres (`usage` table) | `identity` JSONB column always includes groups, organization, and tenant. The `user` field is configurable — when user identity collection is disabled, usernames are not persisted. The `event_id` links back to the OTEL Log in Loki for full audit recovery | When user identity is enabled, data retention policies for the `usage` table should align with the organization's privacy requirements. When disabled, the usage table contains no PII beyond group and organization names |
 | Postgres (`budget_policies` table) | Subject names in the `subjects` JSONB column (e.g., `{"kind": "user", "name": "alice"}`) | Policy definitions are operator-managed configuration, not usage data. Retention follows the policy lifecycle |
-| Redis (key names) | Admission flag keys embed identity names: `ai-metering:{tenant}:admit:user:alice:{hash}`, `ai-metering:{tenant}:admit:group:data-science:{hash}` | Key names persist in Redis snapshots (RDB/AOF), diagnostic output (`KEYS`, `SCAN`, `MONITOR`), and slow-log entries. Operators should treat Redis key names as identity data |
+| Redis (key names) | Admission flag keys embed identity names: `ai-metering:{tenant}:admit:user:alice:{hash}`, `ai-metering:{tenant}:admit:group:{org_id}/data-science:{hash}` | Key names persist in Redis snapshots (RDB/AOF), diagnostic output (`KEYS`, `SCAN`, `MONITOR`), and slow-log entries. Operators should treat Redis key names as identity data |
 | OTEL Log / CloudEvent | `identity` object in the event payload | Forwarded to Loki and the Metering Service. Loki retention policies apply. This is the authoritative record of who made each request |
 
 Operators should ensure that Redis persistence files (RDB snapshots, AOF logs) are protected with the same access controls as identity data. Redis diagnostic commands (`KEYS`, `SCAN`, `MONITOR`) expose key names and should be restricted to authorized operators. If the organization requires that identity names not persist outside the Metering Service, the key layout could be changed to use hashed identity names (similar to the resource hash), at the cost of debuggability — this is an implementation decision, not an architectural one.
