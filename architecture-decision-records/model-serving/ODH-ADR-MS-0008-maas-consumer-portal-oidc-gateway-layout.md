@@ -349,6 +349,8 @@ This option centralizes gateway-related configuration, but it couples UI authent
 * [AI Gateway tenancy ADR](https://github.com/opendatahub-io/architecture-decision-records/blob/main/architecture-decision-records/model-serving/ODH-ADR-MS-0003-ai-gateway-tenancy.md).
 * [MaaS portal integration proof of concept](https://github.com/lphiri/maas-portal-integration-poc).
 * [Praxis native OIDC forward-auth mechanism](https://github.com/praxis-proxy/policy/pull/154).
+* [Parxis RFE :  Browser OIDC authentication and upstream access-token forwarding](https://github.com/praxis-proxy/policy/issues/129)
+* [Praxis RFE: JWT Discovery](https://github.com/praxis-proxy/policy/issues/290)
 * [RHAI-10605](https://redhat.atlassian.net/browse/RHAI-10605).
 
 ## Reviews
