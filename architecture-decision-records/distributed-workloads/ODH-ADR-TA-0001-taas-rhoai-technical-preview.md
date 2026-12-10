@@ -219,8 +219,9 @@ through the request's `backend` field. Algorithm discovery and list, detail, log
 optional `backend` query parameter using the same values as the submission field. It selects the backend for those
 operations; in this TP, it defaults to `ray` when omitted. A job response identifies its selected backend. TaaS does
 not search all backends to resolve a job ID. Algorithm discovery is described in the Algorithm discovery section;
-job controls follow the selected backend's lifecycle. Before adding another backend, define its supported control
-semantics while preserving existing client behavior.
+job controls follow the selected backend's lifecycle. Backend-specific execution, discovery, status mapping, and
+controls belong in backend adapters. Keep the public API contract backend-agnostic and avoid backend-specific contract
+elements. If an exception is ever needed, assess it separately and minimize its impact on existing client behavior.
 
 When Ray and KFT are both enabled and supported, the caller selects the backend with `backend`.
 
