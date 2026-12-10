@@ -350,19 +350,11 @@ and is available to all API callers without project-specific authorization.
 **Requirement:** Report Training Hub algorithms and parameter schemas exposed by the `AlgorithmRegistry` in the
 configured runtime image, rather than a hard-coded universal catalog.
 
-**Proposed implementation:** Configure one `trainingRuntime.image` per TaaS deployment, pinned to an immutable digest.
-At pod startup, an init container using that digest imports its installed Training Hub package and inspects
-`AlgorithmRegistry` and callable metadata. The algorithm implementations stay in the runtime image; the init container
-writes their names and parameter schemas to a `catalog.json` in a shared pod-local `emptyDir`. The API container mounts
-it read-only and uses it for algorithm discovery and request parameter validation. The catalog and submitted training
-jobs use this same digest; changing the configured digest rolls out the TaaS pod and regenerates the catalog. For a
+**Proposed implementation:** Pin `trainingRuntime.image` by immutable digest and generate/version the catalog from its
+Training Hub `AlgorithmRegistry` before deployment. Package the catalog in a static ConfigMap, mounted read-only by the
+API for algorithm discovery and request parameter validation. Update the catalog and runtime image together. For a
 future backend, reuse this method only if its image provides a compatible Training Hub registry; otherwise, define a
-backend-specific discovery source and schema resolver. This matches the approach in
-[training-service PR #12](https://github.com/opendatahub-io/training-service/pull/12).
-
-The proposed storage is ephemeral because the catalog is regenerated at startup and does not need to outlive the pod.
-A ConfigMap is an alternative if the catalog is generated and versioned before deployment against a pinned runtime
-image; the image and catalog must then be updated together.
+backend-specific discovery source and schema resolver.
 
 #### Custom training code submission
 
