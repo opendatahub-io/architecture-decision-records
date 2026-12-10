@@ -17,10 +17,10 @@ This ADR records the user-validated architecture baseline for integrating Traini
 OpenShift AI (RHOAI) as a Technical Preview component targeted for RHOAI 3.7. TaaS provides a project-scoped REST API
 for submitting and observing training jobs; Ray is the first backend.
 
-The baseline applies the RHOAI module-controller pattern to the TaaS API service. For the TP, the selected ingress is the
-`datascience-gateway` used by MLflow and other components. The TaaS operator is not responsible for
-installing or operating Ray, Kueue, or training workloads. The approval recorded here covers the decisions in the
-summary below; unresolved platform and security items remain release gates or require separate owner decisions.
+The baseline applies the RHOAI module-controller pattern to the TaaS API service. Operator and backend ownership are
+summarized below and detailed in [Operator ownership and packaging](#operator-ownership-and-packaging). The approval
+recorded here covers the decisions in the summary below; unresolved platform and security items remain release gates or
+require separate owner decisions.
 
 ## Why
 
@@ -38,18 +38,18 @@ yet publicly specified.
 - Provide a simple REST entry point for training-job submission and observation, so callers do not need to write Python
   client code or backend-specific YAML or learn Ray/KFT submission details.
 - Support Ray as the initial backend through the existing CodeFlare SDK managed RayJob path.
-- Expose cancel, pause, and resume actions, and allow deletion of RayJobs in any state, using the caller's identity.
-- Expose the API through `datascience-gateway` for the TP.
+- Expose caller-authorized cancel, pause, resume, and delete actions for training jobs.
 - Keep the TaaS operator focused on the API service lifecycle and its platform-facing resources.
-- Expose driver-log snapshots and streaming according to the DP API contract, subject to the verification gates in this
-  ADR.
+- Expose caller-authorized driver logs.
 
 ## Non-Goals
 
-- Installing or managing Ray, KubeRay, Kueue, RayJobs, or user training workloads from the TaaS operator.
+- TaaS ownership of Ray, KubeRay, Kueue, or training workloads; see
+  [Operator ownership and packaging](#operator-ownership-and-packaging).
 - Supporting KFT/Trainer as a backend in this TP. The API reports that this backend is unsupported (HTTP 501) until a
   later decision.
-- Providing worker/rank log selection, durable log storage, or a TaaS job database.
+- Providing worker/rank log selection or durable log storage; see the
+  [database decision](#store-job-records-in-a-taas-database).
 - Supporting Compute Profiles; they were removed from the project scope.
 - Defining a generic cross-service job resource or stable cross-backend identifier. The public Training API resource and
   identifier remain training-specific, as in the DP contract.
@@ -63,51 +63,31 @@ yet publicly specified.
 
 ### Decision summary
 
-1. **RHOAI integration:** Ship the `training-service` component with its own `training-service-operator` and a separate stateless API Deployment.
-   The operator owns the API Deployment, Service, configuration, `datascience-gateway` integration, operand
-   NetworkPolicy, and monitoring resources. Keep controller privileges out of the API runtime.
-2. **Backend ownership:** Use Ray first. Ray remains independently enabled through its existing DSC entry; enabling
-   TaaS does not enable Ray. The top-level Training DSC component contains TaaS only for the TP and depends on Ray, so
-   it cannot report `Ready=True` unless Ray is enabled. In RHOAI 3.8 or later, reassess the DSC structure, including
-   whether Ray and KFT should become children of Training. The TaaS operator never installs or removes backend
-   components. Kueue remains separately administered and optional.
-3. **Request identity and SDK boundary:** Use CodeFlare SDK v0.44.1 with the original caller's bearer token only for
-   operations it exposes with the required TaaS behavior. Use caller-token Kubernetes API calls for operations
-   the SDK does not expose or does not support with the required behavior, including RayJob listing and queue
-   validation/discovery. Plan CodeFlare SDK enhancements for missing capabilities that belong there; until then, TaaS
-   uses the Kubernetes API.
-   For SDK operations that call Kubernetes, configure its Kubernetes client explicitly from the incoming caller bearer
-   token. Do not use in-cluster credential auto-detection, which can
-   select the TaaS pod's service account. Kubernetes independently authorizes each Kubernetes operation.
+1. **RHOAI integration:** Ship TaaS as a RHOAI module component with a separate stateless API Deployment. See
+   [Operator ownership and packaging](#operator-ownership-and-packaging) for the component names and operator scope.
+   Keep controller privileges out of the API runtime.
+2. **Backend ownership:** Use Ray first. See
+   [DSC structure and backend enablement](#dsc-structure-and-backend-enablement) for the 3.7 Training component and
+   its Ray dependency.
+3. **Request identity and SDK boundary:** Use CodeFlare SDK v0.44.1 for operations it supports with the required TaaS
+   behavior and use Kubernetes API calls for other operations. See [Caller RBAC contract](#caller-rbac-contract) for
+   authorization and [Caller identity and CodeFlare client isolation](#caller-identity-and-codeflare-client-isolation)
+   for SDK credential handling.
 4. **Ingress:** Expose the API through the existing `datascience-gateway` used by MLflow and other components. Preserve
    the caller's bearer token for caller-native Kubernetes requests.
-5. **Job listing and details:** List RayJob resources through the caller-authorized Kubernetes API, without filtering
-   by submitter. Read job details and status through CodeFlare where the SDK supports the required operation.
-6. **Logs:** Callers can request a `text/plain` snapshot with `follow=false` or receive new log output as an SSE stream
-   with `follow=true`.
-7. **Kueue:** Do not install or manage Kueue. Queue selection is supported in the request body: when supplied, set the
-   Kueue `queue-name` label on the RayJob and check that the named LocalQueue exists in the project using the caller's
-   token before submission; return a clear error promptly if it does not exist or the caller cannot read it. If
-   `queue_name` is omitted, Kueue applies its default behavior; TaaS does not choose the queue. If Kueue is not set up to
-   manage the project, submit without queue selection and the job is not Kueue-managed. Keep project queue
-   discovery in the TP contract. After the Kubernetes API accepts the RayJob, return `202 Accepted` without waiting for
-   Kueue admission. Report a Kueue-suspended RayJob as `PENDING`; quota or other asynchronous admission delays do not
-   delay the POST. Reject promptly with a clear error if the selected LocalQueue's `.status.conditions` contains an
-   entry with `type: Active` and `status: "False"`. Quota shortage is a workload admission state and does not delay the
-   POST. Never silently drop an explicitly requested queue or bypass
-   platform admission policy.
+5. **Job listing and details:** List RayJob resources through the caller-authorized Kubernetes API; see the
+   [Caller RBAC contract](#caller-rbac-contract) for visibility. Read job details and status through CodeFlare where
+   the SDK supports the required operation.
+6. **Logs:** Expose caller-authorized driver logs; response modes and content types are defined in the REST contract.
+7. **Kueue:** Keep Kueue optional and retain project queue discovery in the TP contract. See
+   [Queue submission behavior](#queue-submission-behavior) for queue selection, defaulting, and admission semantics.
 8. **API compatibility:** Use the pinned DP OpenAPI `1.4.0-dp` as the starting contract, and explicitly review any TP
-   change. Add the cancel, pause, and resume operations below to the TP contract; the current DP page does not define
-   them. Retain the project-qualified paths relative to `/api/v1` and obtain final API-owner approval before
+   change. Retain the project-qualified paths relative to `/api/v1` and obtain final API-owner approval before
    implementation. Use the training-job resource and identifier defined by the API
    contract; do not expose a RayJob-shaped public resource or identifier. The backend-neutral training-job identifier
    is used to look up the RayJob in the first, Ray backend.
-9. **Job controls:** Add cancel, pause, and resume actions to the TP API. Cancel stops execution while retaining the
-   RayJob for status inspection; DELETE removes the RayJob in any state, including queued, running, or paused, and
-   asks KubeRay to stop its active workload as part of cleanup. Do not reject DELETE solely because the RayJob is
-   non-terminal.
-   Distinguish a user-requested pause from Kueue's queue-admission suspension in API status. Public action and status
-   semantics follow the API spec; Kueue and KubeRay manage the underlying job lifecycle.
+9. **Job controls:** Add cancel, pause, resume, and delete operations to the TP API. See the REST contract operation
+   table for their behavior.
 
 ### Lifecycle and ownership
 
@@ -128,25 +108,16 @@ flowchart LR
     Gateway --> API
 ```
 
-For RHOAI 3.7, the platform operator adds a top-level `Training` component with TaaS as its only child and keeps the
-existing top-level Ray and KFT entries unchanged. The Training component depends on Ray in the TP, so it cannot report
-`Ready=True` unless Ray is enabled. In RHOAI 3.8 or later, reassess the DSC structure, including whether Ray and KFT
-should become children of Training. The component is named `training-service`, and its operator is named
-`training-service-operator`. Each operator owns its operands: the TaaS operator manages only API operands, while Ray
-and KFT operators own their respective stacks. The TaaS operator follows the module onboarding ADR and guide.
+The TaaS operator follows the module onboarding ADR and guide.
 
 | Element                         | Owner                                      | Boundary                                                                                                                                                    |
 |---------------------------------|--------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `training-service-operator`     | RHOAI module lifecycle                     | Reconciles TaaS API operands and reports readiness; does not own Ray, Kueue, or training jobs.                                                              |
-| TaaS API runtime                | TaaS service                               | Stateless API with no broad workload-management privileges; caller identity is forwarded through `datascience-gateway`.                                  |
-| TaaS API ingress                | `datascience-gateway`                      | Exposes the API through the selected existing gateway used by MLflow and other components.                                                                  |
+| TaaS operator                   | RHOAI module lifecycle                     | Reconciles API operands and reports readiness.                                                                                                             |
+| TaaS API runtime                | TaaS service                               | Stateless API with no broad workload-management privileges.                                                                                                |
+| TaaS API ingress                | `datascience-gateway`                      | Routes API requests to the TaaS service.                                                                                                                   |
 | Ray module / KubeRay operator   | RHOAI Ray component                        | Owns Ray/KubeRay lifecycle and reconciliation of RayJob resources and transient RayClusters.                                                                |
-| Kueue                           | Separately administered platform component | Optional queue admission; TaaS neither installs nor manages it.                                                                                             |
+| Kueue                           | Separately administered platform component | Optional queue admission.                                                                                                                                   |
 | RayJob and transient RayCluster | Caller project and KubeRay                 | Job resource is created in the explicit caller project; KubeRay owns transient cluster reconciliation and cleanup.                                          |
-
-For RHOAI 3.7, enabling TaaS does not enable Ray: administrators continue to manage Ray through its existing DSC entry.
-The Training component remains not ready until Ray is enabled. In RHOAI 3.8 or later, reassess whether Ray and KFT
-should become children of `Training`; this is not part of the 3.7 change.
 
 ### Request and backend flows
 
@@ -159,24 +130,22 @@ sequenceDiagram
     participant CF as CodeFlare SDK
     participant KubeRay as KubeRay
     participant Kueue as Kueue (optional)
-    participant RayHTTP as Ray Jobs API via protected Ray dashboard route
+    participant RayHTTP as Ray Jobs API
     Note over API,CF: Use CodeFlare only for operations it supports with the required behavior - use caller-token Kubernetes API calls for other operations
-    Note over Gateway,API: TaaS is exposed through the selected datascience-gateway
     Note over Caller,API: Existing-job operations accept optional backend query parameter - omitted defaults to Ray in this TP
     Caller ->> Gateway: HTTPS request with caller bearer token
     Gateway ->> API: Forward request with caller token
     alt submit job
         opt queue_name supplied
-            API ->> K8s: Caller-authenticated GET named LocalQueue and inspect Active condition
-            K8s -->> API: Reject if missing, inaccessible, or Active=False - otherwise continue
+            API ->> K8s: GET selected LocalQueue with caller token
+            K8s -->> API: LocalQueue resource
         end
-        API ->> CF: Create request-scoped client with caller token
-        CF ->> K8s: Create RayJob in explicit project;%% TaaS passes the requested queue; Kueue handles an omitted queue
+        API ->> CF: Configure client with caller token
+        CF ->> K8s: Create RayJob in explicit project
         K8s -->> CF: RayJob persisted
         CF -->> API: Return RayJob reference for internal tracking
-        API -->> Gateway: 202 Accepted, training-job ID and Location
-        Gateway -->> Caller: 202 Accepted, training-job ID and Location
-        Note over Caller,KubeRay: The 202 confirms persistence - controller reconciliation and caller polling proceed independently
+        API -->> Gateway: Submission accepted with training-job ID and Location
+        Gateway -->> Caller: Submission accepted with training-job ID and Location
         par Kueue queue admission
             opt Kueue installed and configured
                 Kueue ->> K8s: Watch RayJob and Workload - evaluate queue admission
@@ -203,7 +172,6 @@ sequenceDiagram
     else list jobs
         Caller ->> Gateway: GET /api/v1/projects/{project}/training-jobs?backend={backend} (optional)
         Gateway ->> API: Forward GET with caller token
-        Note over API,K8s: Return all RayJob resources in the requested project - no submitter filter
         API ->> K8s: Caller-token LIST RayJobs in the project
         K8s -->> API: RayJob resources visible to the caller
         API -->> Gateway: Job collection response
@@ -221,28 +189,23 @@ sequenceDiagram
         Gateway -->> Caller: Operation response - observe job state through GET
     else driver logs
         API ->> K8s: Verify caller can read the RayJob and resolve its cluster
-        API ->> CF: Create request-scoped client configured with caller bearer token
-        CF ->> RayHTTP: Fetch snapshot or stream logs with caller identity
-        RayHTTP -->> CF: Driver log chunks
-        CF -->> API: Driver log chunks
-        API -->> Gateway: text/plain snapshot or SSE
-        Gateway -->> Caller: text/plain snapshot or SSE
+        API ->> CF: Configure client with caller bearer token
+        CF ->> RayHTTP: Retrieve driver logs with caller identity
+        RayHTTP -->> CF: Driver log data
+        CF -->> API: Driver log data
+        API -->> Gateway: Relay log response
+        Gateway -->> Caller: Relay log response
     end
 ```
 
-The API requires an explicit project in every project-scoped path. The project in the URL selects the Kubernetes
-namespace; Kubernetes authorizes each request using the caller's permissions in that namespace. TaaS must not select a
-default namespace or fall back to a privileged identity. For CodeFlare, the intended
-configuration supplies the caller bearer token to the SDK's Kubernetes client explicitly; do not use SDK auto-detection
-of the in-pod service-account credential. The SDK's documented `set_api_client(...)` registration must be checked for
-process-global state and concurrent-request safety. The pinned integration must isolate credentials per caller; it must
-not let one request replace the client used by another. `datascience-gateway` must forward the original credential to
-TaaS; if it is unavailable or invalid downstream, fail closed. Never substitute an in-pod service-account token or trust
-caller-supplied identity headers.
+#### Caller identity and CodeFlare client isolation
 
-Verify that the pinned CodeFlare SDK isolates caller-specific clients when requests run concurrently. Do not register a
-different caller client through process-global `set_api_client(...)` state per request unless the SDK guarantees
-isolation.
+Configure CodeFlare's Kubernetes client explicitly with the caller bearer token; do not use SDK auto-detection of the
+in-pod service-account credential. The pinned SDK integration must isolate caller credentials
+across concurrent requests so one caller cannot replace or reuse another caller's client. Do not register per-request
+clients through process-global `set_api_client(...)` state unless the SDK guarantees isolation. If the original caller
+credential is unavailable or invalid downstream, fail closed. Never substitute an in-pod service-account token or trust
+caller-supplied identity headers.
 
 ### REST contract carried forward from DP
 
@@ -255,56 +218,59 @@ The TaaS API uses backend-neutral training-job paths, with Ray as its first back
 through the request's `backend` field. Algorithm discovery and list, detail, log, and control operations accept an
 optional `backend` query parameter using the same values as the submission field. It selects the backend for those
 operations; in this TP, it defaults to `ray` when omitted. A job response identifies its selected backend. TaaS does
-not search all backends to resolve a job ID. Algorithm discovery reads Training Hub algorithms from the configured
-runtime image; job controls follow the selected backend's lifecycle.
-Before adding another backend, define backend-specific algorithm and schema resolution and supported control semantics
-while preserving existing client behavior.
+not search all backends to resolve a job ID. Algorithm discovery is described in the Algorithm discovery section;
+job controls follow the selected backend's lifecycle. Before adding another backend, define its supported control
+semantics while preserving existing client behavior.
 
 | Operation               | Path                                                  | Authorization and behavior                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 |-------------------------|-------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Submit training         | `POST /projects/{project}/training-jobs`              | Create a RayJob with CodeFlare using caller's bearer token. If `queue_name` is supplied, verify that the caller can read the LocalQueue and reject it if `Active=False`, then apply `kueue.x-k8s.io/queue-name`; if omitted, Kueue applies its default behavior and TaaS does not choose a queue. Return `202 Accepted`, the API training-job ID, and `Location` as soon as Kubernetes accepts the RayJob; do not wait for Kueue admission or job start. |
-| List jobs               | `GET /projects/{project}/training-jobs`               | List RayJob resources in `{project}` through the Kubernetes API with the caller's token; do not apply a submitter filter.                                                                                                                                                                                                                                                                                                                                                     |
-| Read job details/status | `GET /projects/{project}/training-jobs/{job_id}`      | Read the RayJob through CodeFlare using the caller's token; map provisioning, waiting, and Kueue-suspended states to `PENDING`, and expose user-requested cancel/pause/resume progress separately.                                                                                                                                                                                                                                                                                 |
-| Read/follow driver logs | `GET /projects/{project}/training-jobs/{job_id}/logs` | Driver logs only. A request-scoped CodeFlare client configured with the caller bearer token retrieves logs; TaaS relays chunks as SSE. Snapshot uses `follow=false`; follow mode uses SSE. `409` if logs are not ready; `410` if the backend execution resources are gone. CodeFlare enforces caller authorization for log retrieval. |
-| Cancel job              | `POST /projects/{project}/training-jobs/{job_id}/cancel`  | Request cancellation of a queued or running job while retaining its RayJob for status inspection. Return `202 Accepted`; expose the eventual terminal state through GET as defined by the API spec.                                                                                                                                                                                                                                                                               |
-| Pause job               | `POST /projects/{project}/training-jobs/{job_id}/pause`   | Request a pause while retaining the RayJob. Return `202 Accepted`; expose pause progress and state through GET as defined by the API spec.                                                                                                                                                                                                                                                                                                                                      |
-| Resume job              | `POST /projects/{project}/training-jobs/{job_id}/resume`  | Request resumption of a paused job. Return `202 Accepted`; expose resumption progress through GET as defined by the API spec.                                                                                                                                                                                                                                                                                                                                                  |
+| Submit training         | `POST /projects/{project}/training-jobs`              | Submit a RayJob through CodeFlare with the caller's bearer token; see Queue submission behavior for queue and response semantics.                                                                                                                                                                                                                                                                                                                                            |
+| List jobs               | `GET /projects/{project}/training-jobs`               | List RayJob resources in `{project}` through the Kubernetes API with the caller's token.                                                                                                                                                                                                                                                                                                                                                                                     |
+| Read job details/status | `GET /projects/{project}/training-jobs/{job_id}`      | Read the RayJob through CodeFlare using the caller's token; map provisioning and waiting states to `PENDING`, and expose user-requested cancel/pause/resume progress separately.                                                                                                                                                                                                                                                                                             |
+| Read/follow driver logs | `GET /projects/{project}/training-jobs/{job_id}/logs` | Driver logs only. `follow=false` returns a `text/plain` snapshot; `follow=true` streams new output as SSE. CodeFlare retrieves logs using the caller bearer token and enforces authorization; TaaS relays the output. `409` if logs are not ready; `410` if the backend execution resources are gone. |
+| Cancel job              | `POST /projects/{project}/training-jobs/{job_id}/cancel`  | Request cancellation of a queued or running job while retaining its RayJob for status inspection. Return `202 Accepted`.                                                                                                                                                                                                                                                                                                                                                       |
+| Pause job               | `POST /projects/{project}/training-jobs/{job_id}/pause`   | Request a pause while retaining the RayJob. Return `202 Accepted`. Distinguish a user-requested pause from Kueue admission suspension.                                                                                                                                                                                                                                                                                                                                        |
+| Resume job              | `POST /projects/{project}/training-jobs/{job_id}/resume`  | Request resumption of a paused job. Checkpoint restoration is handled by the backend/workload; TaaS does not manage checkpoints. Return `202 Accepted`.                                                                                                                                                                                                                                                               |
 | Delete job              | `DELETE /projects/{project}/training-jobs/{job_id}`       | Caller-authorized delete in any state, including queued, running, and paused. Do not reject solely because the RayJob is non-terminal. KubeRay stops non-terminal Ray jobs during RayJob deletion and cleans up managed resources; transient logs and job status may become unavailable after cleanup. External checkpoints and model outputs are not deleted.                                                                                                                                                                              |
-| Discover algorithms     | `GET /algorithms`                                     | Reflect Training Hub algorithms and parameter schemas registered in the configured runtime image, not a hard-coded universal list.                                                                                                                                                                                                                                                                                                                                           |
+| Discover algorithms     | `GET /algorithms`                                     | Return the configured algorithm catalog; see the Algorithm discovery section for its source and schema details.                                                                                                                                                                                                                                                                                                                                                               |
 | Discover project queues | `GET /projects/{project}/queues`                      | Keep the DP endpoint. List LocalQueues in the requested project using the caller's token. If Kueue is absent or not set up for the project, return `200`, `kueue_enabled: false`, `queues: []`.                                                                                                                                                                                                                                                                              |
 
-The request requires `name`, `model`, `dataset`, and `algorithm`. The current DP page describes optional queue, resource
-topology, backend, and output settings. If `queue_name` is omitted, Kueue applies its default behavior; TaaS does not
-choose or add a queue. If Kueue is not set up to manage the project, the job is submitted without Kueue management. If
-the caller names a queue, TaaS checks that LocalQueue with the caller's token; a missing queue, a queue the caller cannot
-read, or a queue with `status.conditions[type=Active].status=False` fails promptly with a clear error. After Kubernetes accepts the RayJob, return
-`202 Accepted` immediately without waiting for Kueue admission. A Kueue-suspended RayJob is reported as `PENDING`; quota
-and other admission delays are asynchronous. A user-requested pause is a separate state from Kueue admission suspension.
-Kueue's LocalQueue `Active` condition can identify some configuration problems, such as an inactive referenced
-ClusterQueue. An active queue can still have jobs waiting for quota; that does not delay or fail the POST. An omitted
-output is ephemeral, and a supplied output requires `destination_uri`. The DP Ray job name
-constraint is DNS-1035-compatible and at most 47 characters. The `kft` backend remains unimplemented and returns `501`.
-Expose job-control progress and outcomes through GET. Keep the stable JSON error format and DP status distinctions
-(`400`, `401`, `403`, `404`, `409`, `410`, `415`, `422`, and `501`); confirm additional TP status values and response
-codes for cancel, pause, resume, and deletion in the TP OpenAPI review.
+#### Queue submission behavior
+
+If `queue_name` is supplied, TaaS checks that the named LocalQueue exists and is readable with the caller's token, then
+sets the Kueue `queue-name` label on the RayJob. Reject promptly if the queue is missing or unreadable, or its
+`.status.conditions` contains `type: Active` with `status: "False"`. If `queue_name` is omitted, let Kueue apply its
+default behavior; if Kueue is not configured for the project, submit the job without Kueue management. Do not silently
+drop an explicitly requested queue or bypass platform admission policy.
+
+After Kubernetes accepts the RayJob, return `202 Accepted` without waiting for Kueue admission. A RayJob suspended by
+Kueue is reported as `PENDING`; quota and other admission delays are asynchronous and do not delay the POST.
+
+The request requires `name`, `model`, `dataset`, and `algorithm`. The current DP page describes optional resource
+topology, backend, and output settings. An omitted output is ephemeral, and a supplied output requires `destination_uri`.
+The DP Ray job name constraint is DNS-1035-compatible and at most 47 characters. Keep the stable JSON error format and
+DP status distinctions (`400`, `401`, `403`, `404`, `409`, `410`, `415`, `422`, and `501`).
 
 ### Caller RBAC contract
 
-The API uses the caller's identity for SDK-backed Ray operations and sends direct Kubernetes operations with the
-caller's token. Kubernetes RBAC authorizes each Kubernetes request. TaaS does not perform a separate SAR preflight or
-maintain an endpoint-to-resource authorization policy.
+Project-scoped requests include `{project}`, which selects the Kubernetes namespace. TaaS sends Kubernetes operations
+with the caller's identity, and Kubernetes RBAC authorizes each request. TaaS does not perform a separate SAR preflight
+or endpoint-to-resource permission mapping, select a default namespace, or use a privileged identity as a fallback.
 
 | API operation           | Required permission or scope                                                                                    | Enforcement                                                                                                        |
 |-------------------------|-----------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------|
-| Submit                  | `create` on `rayjobs.ray.io` in `{project}`                                                                     | Kubernetes API server; CodeFlare request-scoped client                                                             |
-| List jobs               | `list` on `rayjobs.ray.io` in `{project}`; no submitter filter                                                    | Kubernetes API server with the caller's token                                                                        |
+| Submit                  | `create` on `rayjobs.ray.io` in `{project}`                                                                     | Kubernetes API server through CodeFlare using caller identity                                                     |
+| List jobs               | `list` on `rayjobs.ray.io` in `{project}`                                                                     | Kubernetes API server with the caller's token                                                                        |
 | Read job                | `get` on `rayjobs.ray.io` in `{project}`                                                                        | Kubernetes API server through CodeFlare SDK with caller identity                                                   |
-| Cancel job              | RayJob operation in `{project}`                                                                                  | Kubernetes API server applies the caller's RBAC; behavior follows the API spec                                        |
-| Pause / resume job      | `patch` on `rayjobs.ray.io` in `{project}` if implemented through RayJob suspension                            | Kubernetes API server; coordinate with Kueue because it also controls `spec.suspend`                               |
-| Delete job              | `delete` on `rayjobs.ray.io` in `{project}`                                                                     | Kubernetes API server; allowed in any state and triggers cleanup for active workloads                               |
-| Validate supplied queue | `get` on `localqueues.kueue.x-k8s.io` in `{project}` when `queue_name` is supplied                              | Kubernetes API server; fail promptly if the queue is missing, unreadable, or has `Active=False`                    |
+| Cancel job              | RayJob operation in `{project}`                                                                                  | Kubernetes API server applies the caller's RBAC                                                                      |
+| Pause / resume job      | `patch` on `rayjobs.ray.io` in `{project}` if implemented through RayJob suspension                            | Kubernetes API server applies the caller's RBAC                                                                      |
+| Delete job              | `delete` on `rayjobs.ray.io` in `{project}`                                                                     | Kubernetes API server applies the caller's RBAC                                                                      |
+| Validate supplied queue | `get` on `localqueues.kueue.x-k8s.io` in `{project}` when `queue_name` is supplied                              | Kubernetes API server with the caller's token                                                                      |
 | Discover queues         | `list` on `localqueues.kueue.x-k8s.io` in `{project}`                                                           | Kubernetes API server; absence of Kueue is handled without cluster-scoped list permission                          |
 | Read logs               | Caller-authorized access to the Ray job's logs through CodeFlare                                                  | CodeFlare SDK enforces the caller's authorization; no shared credential is used                                     |
+
+Callers with `list` permission on RayJobs in `{project}` see all RayJobs in that namespace, regardless of submitter;
+TaaS does not apply a submitter filter.
 
 The API accepts callers authenticated as OpenShift identities. For a non-human caller, the customer chooses and sets up
 the identity, for example a ServiceAccount with the required project RBAC, and manages its token issuance and rotation.
@@ -314,85 +280,70 @@ provision or manage customer identities or require a separate non-human authenti
 The TaaS operator has narrowly scoped permissions to reconcile the API service operands and
 discover module dependencies. Those permissions do not grant the TaaS **API service** permission to impersonate callers
 or submit jobs as its service account. The TaaS API runtime must not receive broad RayJob CRUD, Secret-read, or
-cluster-wide Kueue-list permissions merely to make caller-native operations work. Kubernetes RBAC collection `list`
-permission is namespace-scoped and does not filter by job creator. TaaS lists all RayJob resources in the requested
-project with the caller's token, without a submitter filter.
+cluster-wide Kueue-list permissions merely to make caller-native operations work.
 
 ### Workload authority and data handling
 
-The TaaS request does not accept ServiceAccount names or raw credential values. It accepts project-scoped storage
-references: `hf://` identifies a Hugging Face repository URL and carries the name of its credential Secret; `s3://`
-identifies an S3 connection backed by a project Secret, and `pvc://` identifies a PVC. During submission, TaaS uses
-the caller's Kubernetes token to resolve and check the referenced project resources. This checks reference access only:
-the Ray workload accesses PVC data through its mounted volume and Hugging Face/S3 data using the referenced storage
-credentials, not the caller's OpenShift token. TaaS submits RayJobs as the caller, so matching platform authorization
-and admission controls continue to apply to those RayJobs as they do to direct submissions. TaaS does not
+The TaaS request does not accept ServiceAccount names. TaaS checks project-scoped storage references as described in the
+[Caller RBAC contract](#caller-rbac-contract); this authorizes reference access only. Workload storage access follows
+the [storage authentication decision](#storage-authentication-and-reference-access), not the caller's identity.
+Matching platform authorization and admission controls apply to TaaS and direct RayJob submissions alike. TaaS does not
 install, configure, or modify Ray/KubeRay admission policy; standalone
-Ray/KubeRay policy validation is outside this ADR. TaaS has no separate job database or storage. Kubernetes stores the
-accepted non-secret submission in RayJob metadata, and caller-authorized job details return it in the `submission` field
-defined by the API contract. TaaS does not persist credentials or driver logs. Ray retains job/log state only for its
-configured lifetime. Never log bearer tokens or credentials; treat driver logs as sensitive user content.
+Ray/KubeRay policy validation is outside this ADR. As described in the [database decision](#store-job-records-in-a-taas-database),
+Kubernetes stores the accepted non-secret submission in RayJob metadata, and caller-authorized job details return it in
+the `submission` field defined by the API contract. TaaS does not persist credentials or driver logs. Ray retains
+job/log state only for its configured lifetime. Avoid logging bearer tokens or credentials; treat driver logs as
+potentially sensitive user content.
 
 ### Release gates
 
 Before TP release, owners must demonstrate:
 
-- Original bearer-token propagation through `datascience-gateway` to caller-native Kubernetes API calls and the
-  CodeFlare Kubernetes client.
-- CodeFlare client isolation with the pinned SDK: prove that concurrent requests cannot overwrite or reuse each other's
-  caller credentials; do not use `set_api_client(...)` as per-request mutable global state unless the implementation
-  provides and verifies isolation.
+- Verify `datascience-gateway` forwards the original bearer token to caller-native Kubernetes API calls and the
+  CodeFlare Kubernetes client against the supported RHOAI 3.7 release.
+- Verify [CodeFlare client isolation](#caller-identity-and-codeflare-client-isolation) under concurrent requests.
 - Caller authorization for RayJob create/list/get/patch/delete, job-control actions, and namespaced LocalQueue reads.
   Verify that the Kubernetes RayJob list call uses the caller identity, and verify that project-local storage
   references are resolved with caller authorization. Separately verify that the workload uses the referenced HF/S3
   credentials or mounted PVC to access the data. Fail closed on missing or unauthorized resources, with no service-
   account fallback or cluster-scoped Kueue probe.
-- Verify cancel, pause, resume, and delete behavior against the API spec and supported Ray, KubeRay, CodeFlare, and
-  Kueue versions. Kubernetes RBAC authorizes each caller operation; active deletion stops the workload. Verify that
-  resuming a user-paused job does not clear a Kueue admission suspension. TaaS does not manage checkpoints; restoration
-  depends on the backend and workload saving and loading checkpoints, and is not guaranteed by a configured checkpoint
-  location alone.
+- Verify control operations against the API contract and supported Ray, KubeRay, CodeFlare, and Kueue versions,
+  including the pause/Kueue interaction in the operation table and backend/workload checkpoint behavior.
 - Verify the exact CodeFlare submission path does not require cluster-scoped Kueue, DataScienceCluster, or
   operator-version reads under the caller identity; disable or isolate any such optional probe rather than granting
   cluster-wide read to API callers.
-- Snapshot and SSE behavior on the exact supported Ray image: memory/latency bounds, SSE backpressure and disconnect
-  cleanup, and the image's worker-log redirection/deduplication behavior.
-- RHOAI 3.7 Training component lifecycle, `datascience-gateway` routing, and bearer-token forwarding against the
-  actual release API.
+- Verify snapshot and SSE behavior on the exact supported Ray image, including memory/latency bounds, backpressure,
+  disconnect cleanup, and worker-log redirection/deduplication.
+- RHOAI 3.7 Training component lifecycle and API shape against the supported release.
 - Test CodeFlare SDK v0.44.1 with the supported Ray image, KubeRay version, and RayJob submission mode as one
   configuration.
 - Verify the supported KubeRay status exposed while Kueue holds a RayJob suspended, and map that state to API `PENDING`
   without polling admission in the submit request.
 
-### Additional requirements and decisions
+### Detailed requirements and design
 
-The following requirements and decisions extend the TP architecture described above.
+The following sections provide implementation detail and additional requirements for the selected TP architecture.
 
 #### Operator ownership and packaging
 
 **Decision:** The component is named `training-service` and its operator is named `training-service-operator`. The
-operator owns the API Deployment and its platform-facing resources and release lifecycle. It does not own Ray, Kueue,
-or training workloads.
+operator owns the API Deployment, Service, configuration, `datascience-gateway` integration, operand NetworkPolicy,
+monitoring resources, and release lifecycle. It does not own Ray, Kueue, or training workloads.
 
 #### DSC structure and backend enablement
 
-**Decision:** For RHOAI 3.7, add a top-level `Training` DSC component with TaaS as its only child and preserve the
-existing top-level Ray and KFT entries. The DSC dependency requires Ray for Training to report `Ready=True` in the TP.
-In RHOAI 3.8 or later, reassess the DSC structure, including whether Ray and KFT should become children of Training.
-This does not add KFT backend support to the TP API.
+**Decision:** For RHOAI 3.7, add a top-level `Training` DSC component with TaaS as its only child; keep Ray and KFT at
+their existing top-level entries. Ray remains independently enabled, and the Training component depends on Ray to
+report `Ready=True`. In RHOAI 3.8 or later, reassess whether Ray and KFT should become children of Training.
 
 #### Multi-tenancy and authorization
 
-**Requirement:** Treat the OpenShift project/namespace named by `{project}` as the tenant. Kubernetes RBAC authorizes
-each Kubernetes operation sent with the caller's identity. TaaS does not add a SAR preflight or maintain a separate
-endpoint-to-resource authorization policy. Algorithm discovery is the only non-Kubernetes endpoint and is available to
-all API callers without project-specific authorization.
+**Requirement:** Treat the OpenShift project/namespace named by `{project}` as the tenant; see the [Caller RBAC
+contract](#caller-rbac-contract) for its authorization model. Algorithm discovery is the only non-Kubernetes endpoint
+and is available to all API callers without project-specific authorization.
 
-- **Job visibility:** Callers with list access to `{project}` see all RayJobs there, regardless of submitter; TaaS lists
-  RayJob resources through the Kubernetes API with the caller's token.
-- **Related resources:** Logs follow their RayJob in `{project}`. Model, dataset, and custom-code storage access uses
-  project-scoped RHOAI Connections for the TP, with Data Connect Hub support planned when available, or authorized
-  PVCs; TaaS does not manage raw storage credentials. MLflow workspace tenancy is deferred to the RHAIRFE-3752 strategy.
+- **Related resources:** Logs follow their RayJob in `{project}`. MLflow workspace tenancy is deferred to the
+  RHAIRFE-3752 strategy.
 
 #### Algorithm discovery
 
@@ -421,9 +372,8 @@ supported in the TP. RHAIRFE-3751 requests this custom-code path; it extends the
 new service or backend. Supported frameworks and runtime configurations remain subject to refinement.
 
 1. **Reference a packaged code artifact (recommended).** Accept a project-authorized PVC path or S3-compatible object
-   URI, together with an entrypoint and parameters. For S3, the request also references the approved storage Connection;
-   for PVC, the workload mounts the authorized claim. Pin the artifact with an immutable object version or digest where
-   supported. The workload reads the artifact through the approved Connection or authorized PVC.
+   URI, together with an entrypoint and parameters. Apply the storage authentication and authorization decision below.
+   Pin the artifact with an immutable object version or digest where supported.
 
 2. **Inline source in the REST request.** Accept source or a function definition with an entrypoint and parameters.
    Enforce request-size limits and define the supported language/function contract, dependencies, source validation, and
@@ -434,11 +384,13 @@ For either input mode, user code runs within administrator-approved runtime and 
 to TaaS credentials, service-host files, or other projects' resources. Define source and non-secret parameter visibility
 in job inspection and the output contract as part of the submission design.
 
-#### Model, dataset, and output storage authentication
+#### Storage authentication and reference access
 
-**Decision:** For the TP, use project-scoped RHOAI Connections for model, dataset, and output storage credentials. Add
-Data Connect Hub support when that component is available. Do not send raw storage credentials in the request. Storage
-credentials are separate from the caller's OpenShift bearer token, which authorizes API and Kubernetes operations.
+**Decision:** For the TP, use project-scoped RHOAI Connections for model, dataset, and output storage credentials. Use
+the same Connections for packaged S3 code artifacts; packaged PVC artifacts use an authorized project claim. Add Data
+Connect Hub support when that component is available. Do not accept raw storage credentials in requests. The workload
+uses the configured storage credentials; project resource authorization follows the [Caller RBAC
+contract](#caller-rbac-contract).
 
 ## Alternative approaches for the selected TP architecture
 
@@ -446,19 +398,16 @@ credentials are separate from the caller's OpenShift bearer token, which authori
 
 Not Recommended. Ray and Kueue have independent platform modules and administrator-controlled lifecycles. Putting their
 operators or CRDs under TaaS would broaden permissions, couple releases, and risk removing capabilities still used by
-other components. The Training DSC dependency controls readiness; the TaaS operator does not install or manage either
-backend. Kueue remains optional and separately managed.
+other components.
 
 ### Submit jobs with a TaaS service account after a SAR check
 
-Not Recommended. This replaces the caller's authorization with the service account's permissions and creates a check/use gap.
-RayJob creation, updates, deletion, and Kubernetes reads must be sent to the Kubernetes API with the caller's token, so
-Kubernetes RBAC authorizes each operation. Log retrieval is not permission to use a shared Ray identity for submission
-or control.
+Not Recommended. This would substitute service-account permissions for the caller's authorization and create a
+check/use gap. See the [Caller RBAC contract](#caller-rbac-contract) for the selected model.
 
 ### Expose TaaS directly through an OpenShift Route
 
-Not Recommended for the TP. The selected ingress is `datascience-gateway`.
+Not Recommended for the TP; see the ingress decision in the Decision Summary.
 
 ### Store job records in a TaaS database
 
@@ -469,8 +418,7 @@ availability. Durable logs or cross-backend history would require a separate ret
 
 ### Enable a KFT/Trainer backend first
 
-Rejected for this TP. The final DP agreement selected Ray as the first backend; KFT/Trainer support is deferred and
-returns 501 until separately implemented and supported.
+Not recommended for this TP; see the current backend support boundary in [Non-Goals](#non-goals).
 
 ### Provide all-worker or rank-specific logs
 
@@ -480,37 +428,23 @@ rank-specific contract would require the training runtime to identify or funnel 
 
 ## Security and Privacy Considerations
 
-- The Kubernetes API server authorizes RayJob creation and detail reads through CodeFlare, and RayJob list/control/delete
-  and LocalQueue operations through direct caller-token requests. CodeFlare log operations must also preserve and enforce
-  the caller's identity at their downstream API. Never submit as the TaaS service account after a
-  TokenReview or SAR check.
-- Forward the original bearer token through the selected ingress path for caller-native Kubernetes calls.
-  Identity headers alone cannot authorize downstream API operations.
-- For non-human callers, customers choose and manage an OpenShift identity, such as a ServiceAccount with least-privilege
-  project RBAC. TaaS accepts that identity through the same caller-authentication path and does not provision identities
-  or tokens. Keep the caller identity separate from the TaaS API pod's service account; do not submit on the caller's
-  behalf using a shared TaaS runtime token.
+- See the [Caller RBAC contract](#caller-rbac-contract) for Kubernetes authorization and caller identity handling.
 - The Ray Jobs API is not a per-OpenShift-user API by default. Ray warns that access to the dashboard/Jobs services can
   allow arbitrary code execution; protect the Ray dashboard Route with the supported RHOAI authentication and
-  kube-rbac-proxy path. CodeFlare log retrieval uses the caller identity. RayJob controls use
-  caller-token Kubernetes operations, authorized by Kubernetes RBAC. Do not give the TaaS service account enhanced Ray
+  kube-rbac-proxy path. Do not give the TaaS service account enhanced Ray
   permissions for logs or control. Current upstream Ray token authentication is a
   single static cluster token, not per-user identity; do not treat it as the caller's identity or expose it to API callers.
-- TaaS does not expose caller-selected ServiceAccounts or arbitrary Secret mounts and does not modify platform
-  authorization or admission policy. Ray/KubeRay policy is managed and validated at the platform/component level, outside
-  this ADR.
-- TaaS does not persist credentials or log contents. Kubernetes stores the accepted non-secret submission in RayJob
-  metadata and caller-authorized job details return it in the `submission` field as defined by the API contract. Avoid
-  logging tokens or other credentials; treat returned driver logs as potentially sensitive user content.
-- Keep Kueue and Ray installation/lifecycle outside the TaaS operator. The operator and API runtime have
-  different permission needs; the API runtime must not inherit the module controller's privileges.
+- See [Workload authority and data handling](#workload-authority-and-data-handling) for TaaS request boundaries,
+  platform policy ownership, submission retention, credential handling, and driver-log treatment.
+- The operator and API runtime have different permission needs; the API runtime must not inherit the module
+  controller's privileges.
 
 ## Risks
 
-- **Ray Jobs/dashboard access is privileged.** It can expose job submission and other control operations; the
-  supported protected Ray dashboard route and CodeFlare caller authorization must remain in place.
-- **Platform RayJob policy is outside TaaS scope.** The API submits RayJobs as the caller and does not configure
-  Ray/KubeRay admission policy. Matching platform controls apply to TaaS and direct RayJob submissions alike.
+- **Ray Jobs/dashboard access is privileged.** It can expose job submission and other control operations; see Security
+  and Privacy for the required route protection.
+- **Platform policy dependency:** TaaS relies on platform RayJob controls for its submissions; see
+  [Workload authority and data handling](#workload-authority-and-data-handling).
 - **Snapshot logging may consume excessive memory or latency.** The SDK fetches the full driver log before TaaS applies
   its tail limit; impose and validate bounded response behavior.
 - **Streaming behavior is best-effort.** Ray's `tail_job_logs` is a WebSocket iterator; reconnect, resume cursor, and
@@ -519,12 +453,12 @@ rank-specific contract would require the training runtime to identify or funnel 
 - **Pause/resume may not preserve training progress.** KubeRay's current upstream suspension behavior deletes the
   RayCluster and submitter; a new cluster is created on resume. Continuing from the prior training step may require
   checkpoint support in the user-provided training code. Kueue also uses the RayJob suspension field for admission.
-- **3.7 platform interfaces may change.** Validate component lifecycle, `datascience-gateway` routing and token
-  forwarding, and API shape against the supported release.
+- **3.7 platform interfaces may change.** Validate component lifecycle and API shape against the supported release;
+  ingress token forwarding is covered by the release gate above.
 - **Kueue defaulting depends on platform setup.** The no-queue behavior only uses the intended Kueue default if the
   supported installation provides the required LocalQueue defaulting behavior in the project.
-- **Project-wide job visibility:** Callers with permission to list RayJobs can see jobs submitted by others in the same
-  project; Kubernetes RBAC does not filter by submitter.
+- **Project-wide job visibility:** Namespace `list` permission exposes other submitters' jobs; see the Caller RBAC
+  contract.
 
 ## Stakeholder Impacts
 
