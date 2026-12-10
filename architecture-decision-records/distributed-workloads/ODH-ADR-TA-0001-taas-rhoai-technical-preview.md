@@ -73,7 +73,7 @@ yet publicly specified.
    behavior and use Kubernetes API calls for other operations. See [Caller RBAC contract](#caller-rbac-contract) for
    authorization and [Caller identity and CodeFlare client isolation](#caller-identity-and-codeflare-client-isolation)
    for SDK credential handling.
-4. **Ingress:** Expose the API through the existing `datascience-gateway` used by MLflow and other components. Preserve
+4. **Ingress:** Expose the API through the existing `data-science-gateway` used by MLflow and other components. Preserve
    the caller's bearer token for caller-native Kubernetes requests.
 5. **Job listing and details:** List RayJob resources through the caller-authorized Kubernetes API; see the
    [Caller RBAC contract](#caller-rbac-contract) for visibility. Read job details and status through CodeFlare where
@@ -104,7 +104,7 @@ flowchart LR
     Ray --> KubeRay[KubeRay operator]
     KubeRay -->|reconciles| RayJob[RayJob and transient RayCluster]
     Admin -->|manages independently| Kueue[Kueue, optional]
-    Caller[Caller] --> Gateway[datascience-gateway]
+    Caller[Caller] --> Gateway[data-science-gateway]
     Gateway --> API
 ```
 
@@ -114,7 +114,7 @@ The TaaS operator follows the module onboarding ADR and guide.
 |---------------------------------|--------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | TaaS operator                   | RHOAI module lifecycle                     | Reconciles API operands and reports readiness.                                                                                                             |
 | TaaS API runtime                | TaaS service                               | Stateless API with no broad workload-management privileges.                                                                                                |
-| TaaS API ingress                | `datascience-gateway`                      | Routes API requests to the TaaS service.                                                                                                                   |
+| TaaS API ingress                | `data-science-gateway`                      | Routes API requests to the TaaS service.                                                                                                                   |
 | Ray module / KubeRay operator   | RHOAI Ray component                        | Owns Ray/KubeRay lifecycle and reconciliation of RayJob resources and transient RayClusters.                                                                |
 | Kueue                           | Separately administered platform component | Optional queue admission.                                                                                                                                   |
 | RayJob and transient RayCluster | Caller project and KubeRay                 | Job resource is created in the explicit caller project; KubeRay owns transient cluster reconciliation and cleanup.                                          |
@@ -124,7 +124,7 @@ The TaaS operator follows the module onboarding ADR and guide.
 ```mermaid
 sequenceDiagram
     actor Caller
-    participant Gateway as datascience-gateway
+    participant Gateway as data-science-gateway
     participant API as TaaS API
     participant K8s as Kubernetes API
     participant CF as CodeFlare SDK
@@ -299,7 +299,7 @@ potentially sensitive user content.
 
 Before TP release, owners must demonstrate:
 
-- Verify `datascience-gateway` forwards the original bearer token to caller-native Kubernetes API calls and the
+- Verify `data-science-gateway` forwards the original bearer token to caller-native Kubernetes API calls and the
   CodeFlare Kubernetes client against the supported RHOAI 3.7 release.
 - Verify [CodeFlare client isolation](#caller-identity-and-codeflare-client-isolation) under concurrent requests.
 - Caller authorization for RayJob create/list/get/patch/delete, job-control actions, and namespaced LocalQueue reads.
@@ -327,7 +327,7 @@ The following sections provide implementation detail and additional requirements
 #### Operator ownership and packaging
 
 **Decision:** The component is named `training-service` and its operator is named `training-service-operator`. The
-operator owns the API Deployment, Service, configuration, `datascience-gateway` integration, operand NetworkPolicy,
+operator owns the API Deployment, Service, configuration, `data-science-gateway` integration, operand NetworkPolicy,
 monitoring resources, and release lifecycle. It does not own Ray, Kueue, or training workloads.
 
 #### DSC structure and backend enablement
