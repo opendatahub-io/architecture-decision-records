@@ -299,7 +299,7 @@ Binds one or more subjects to a budget with a rate table and optional overage be
 | `rate_ref` | string | References a Rate by name — controls BU pricing for all subjects in this policy |
 | `subjects` | list | One or more subjects (see below) |
 | `subjects[].kind` | one of | `user`, `group`, `organization`, or `tenant` |
-| `subjects[].name` | string | Identity of the subject |
+| `subjects[].name` | string | Identity of the subject. For `group` subjects, the name may be qualified with an organization prefix (`org/group`) to restrict the policy to a specific organization — see [Group and Organization Scoping](#group-and-organization-scoping). An unqualified group name matches the group regardless of organization |
 | `overage` | optional | Overage behavior when the budget is exhausted. Only `soft` is supported in the initial implementation (see below) |
 | `deduct_overage` | optional, boolean | If true, any overage from the previous period is deducted from the next period's balance at renewal. Defaults to false |
 
@@ -502,11 +502,23 @@ Identity resolution happens entirely within Praxis. Praxis passes the resolved i
 
 #### Group and Organization Scoping
 
-Group names arrive unqualified on the wire (the OIDC `groups` claim carries plain names such as `ai-grid-users`). In the AI Grid shared-OIDC model ([ODH-ADR-MS-0007](../model-serving/ODH-ADR-MS-0007-ai-grid-shared-oidc-identity-contract.md)), each token carries exactly one `org_id` and all groups in that token belong to that organization. The identity object carries the organization as a separate first-class field alongside the groups, so group names do not need to be qualified — the organization dimension already disambiguates at the identity level.
+Group names arrive unqualified on the wire (the OIDC `groups` claim carries plain names such as `ai-grid-users`). In the AI Grid shared-OIDC model ([ODH-ADR-MS-0007](../model-serving/ODH-ADR-MS-0007-ai-grid-shared-oidc-identity-contract.md)), each token carries exactly one `org_id` and all groups in that token belong to that organization. The identity object carries the organization as a separate first-class field alongside the groups, so group names do not need to be qualified in the identity — the organization dimension already disambiguates at the identity level. The usage ledger stores groups unqualified alongside the organization field, preserving the wire format.
 
-The Metering Service uses the full identity tuple (user, groups, organization, tenant) for policy matching and accounting, so it never confuses groups across organizations. At the Redis key level, admission flags for groups qualify the name with the organization when one is present: `ai-metering:{tenant}:admit:group:{org}/{name}:{resource_hash}`. This prevents two organizations under the same tenant that define a group with the same name (e.g., `data-scientists`) from sharing a flag. The crate already receives the full identity including the organization, so it constructs the qualified key automatically. In vanilla RHOAI deployments without AI Grid organizations, the organization is absent and the key uses the plain group name: `ai-metering:{tenant}:admit:group:{name}:{resource_hash}`.
+**Policy subjects.** A BudgetPolicy's group subject may be qualified with an organization prefix to restrict the policy to a specific organization:
 
-> **Note:** MaaS qualifies groups internally to `org_id/group_name` at the maas-api level for subscription authorization ([ODH-ADR-MS-0007 § Group claim](../model-serving/ODH-ADR-MS-0007-ai-grid-shared-oidc-identity-contract.md)). The Metering Service does not adopt this convention — it keeps group names plain in the identity object and scopes them structurally via the organization field and the Redis key layout.
+```json
+// Matches "data-scientists" in any organization
+{"kind": "group", "name": "data-scientists"}
+
+// Matches "data-scientists" only in organization "research"
+{"kind": "group", "name": "research/data-scientists"}
+```
+
+At policy matching time, the Metering Service compares the subject name against both the plain group name and the organization-qualified form (`org/group`) derived from the event's identity. An unqualified subject matches the group regardless of organization; a qualified subject matches only when both the organization prefix and the group name match the identity. This keeps the `Subject` type uniform (kind + name) with no conditional fields that would only apply to one kind.
+
+**Admission keys.** At the Redis key level, admission flags for groups always qualify the name with the organization when one is present: `ai-metering:{tenant}:admit:group:{org}/{name}:{resource_hash}`. This prevents two organizations under the same tenant that define a group with the same name (e.g., `data-scientists`) from sharing a flag. The crate already receives the full identity including the organization, so it constructs the qualified key automatically. A subject name that is already qualified (contains `/`) is used as-is. In vanilla RHOAI deployments without AI Grid organizations, the organization is absent and the key uses the plain group name: `ai-metering:{tenant}:admit:group:{name}:{resource_hash}`.
+
+> **Note:** MaaS qualifies groups internally to `org_id/group_name` at the maas-api level for subscription authorization ([ODH-ADR-MS-0007 § Group claim](../model-serving/ODH-ADR-MS-0007-ai-grid-shared-oidc-identity-contract.md)). The Metering Service adopts the same `org/group` convention for policy subjects and admission keys, but keeps group names plain and unqualified in the identity object and the usage ledger — the organization field provides the scoping structurally.
 
 #### Relationship to MaaSAuthPolicy.spec.meteringMetadata.organizationId
 
@@ -1270,7 +1282,7 @@ All tables include a `tenant_id` column for multi-tenancy. Dynamic fields (resou
 | `tenant_id` | text | Tenant scope |
 | `budget_ref` | text | References a budget by name |
 | `rate_ref` | text | References a rate by name |
-| `subjects` | jsonb | Array of subjects, each with `kind` and `name` (e.g., `[{"kind": "user", "name": "alice"}, {"kind": "user", "name": "bob"}]`) |
+| `subjects` | jsonb | Array of subjects, each with `kind` and `name`. Group subjects may use an org-qualified name (`org/group`) to restrict matching to one organization (e.g., `[{"kind": "user", "name": "alice"}, {"kind": "group", "name": "research/data-scientists"}]`) |
 | `overage` | jsonb | Overage configuration — `soft` with optional rate_ref (null for hard enforcement) |
 | `deduct_overage` | boolean | Whether to deduct previous period overage from next period balance. Default false |
 | `created_by` / `updated_by` | text | The authenticated caller behind each mutation |
