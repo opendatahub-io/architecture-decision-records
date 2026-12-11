@@ -78,10 +78,9 @@ gateway) and narrower than ODH-ADR-MS-0005 (ExternalModel two-plane split).
   where "report quota usage" is called out below as a PPE/QoS gap.
 - Changing InferencePool / EPP (optional, stays separate).
 - Migrating MaaS to PPE-minted tokens. MaaS API already mints the keys /
-  tokens in use; PPE token minting ([policy#380](https://github.com/praxis-proxy/policy/issues/380))
-  is a future option only — see Future plans. Any move to PPE-minted tokens
-  needs its own migration plan, since live credentials would have to carry
-  over without breaking clients.
+  tokens in use; PPE token minting is a future option only — see Future plans.
+  Any move to PPE-minted tokens needs its own migration plan, since live
+  credentials would have to carry over without breaking clients.
 
 ## How
 
@@ -100,16 +99,20 @@ into **one** Praxis deployment whose filter chain runs:
 3. Post-auth payload chain
 
 No RHCL wasm shim and no priority dance against Kuadrant on that path. Pre-auth
-work (body → model name) stays ahead of PPE identity / ratelimit by ordering
-inside one chain via PPE hook phases (`ratelimit.pre_identity` before identity;
-authz after).
+work (body → model name) stays ahead of PPE identity / rate limiting. Model-keyed
+rate limiting uses the `ratelimit.llm_input` hook, shipped in PPE 0.8.0, not
+`ratelimit.pre_identity`, which does not extract the model; host wiring of the
+hook is tracked in [Praxis #1651](https://github.com/praxis-proxy/praxis/issues/1651).
+Authz runs after identity.
 
 - Fail-closed policy enforcement on the inference path.
 - Praxis must **hot-reload the PPE document on ConfigMap change** — required, not
   optional. Policy changes take effect without a pod roll; RHCL/Kuadrant
   reconcile continuously today and PPE cannot regress that.
-- **Credential injection** (provider credential injection for external models)
-  is planned in PPE ([policy#380](https://github.com/praxis-proxy/policy/issues/380))
+- **Credential injection** (provider credential injection and rotation for
+  external models) is planned in PPE
+  ([policy#380](https://github.com/praxis-proxy/policy/issues/380);
+  [PR #415](https://github.com/praxis-proxy/policy/pull/415), spec in progress)
   and is covered in the [companion ExternalModel ADR (PR 191)](https://github.com/opendatahub-io/architecture-decision-records/pull/191),
   not here.
 
@@ -145,13 +148,16 @@ YAML.
 Alternatives considered: ai-gateway-controller renders from published MaaS
 data (inverts ownership).
 
-**Reload:** Praxis must hot-reload the PPE document on ConfigMap / CR change
-([policy#303](https://github.com/praxis-proxy/policy/issues/303) — honor plugin
-lifecycle on configuration reload). This is a hard requirement from Praxis, not
-a preference: policy and filter-chain changes must take effect without a pod
-roll, matching Kuadrant's continuous reconcile. A config-hash Deployment roll
-remains only as a stopgap for secret changes, which PPE refuses to mutate on
-reload today; closing that gap is upstream work to track.
+**Reload:** host-side config watching and PPE document reload are separate
+contracts. The Praxis host must watch the mounted ConfigMap / CR and hand PPE a
+new document without a pod roll. Policy and filter-chain changes must take
+effect without restart, a hard requirement, matching Kuadrant's continuous
+reconcile. Plugin lifecycle on reload is tracked in
+[policy#303](https://github.com/praxis-proxy/policy/issues/303); secret reload is
+already supported by [PR #291](https://github.com/praxis-proxy/policy/pull/291),
+though some binding changes still require reinitialization. Until binding
+reinitialization lands, a config-hash Deployment roll remains a stopgap for
+those secret changes only.
 
 ### Coexistence and cut-over
 
@@ -185,10 +191,14 @@ flipping existing tenants:
 - **Migration backfill:** before the absent-means-`ppe` default ships,
   `ai-gateway-controller` writes `maas.opendatahub.io/policy-engine: rhcl`
   onto every `AITenant` that lacks the annotation — as a **continuous
-  reconcile**, not a one-shot scan, so tenants created after the backfill
-  starts and before the default ships are also covered. Every `AITenant`
-  present when the default takes effect carries an explicit annotation;
-  existing tenants keep RHCL until they are explicitly migrated.
+  reconcile**, not a one-shot scan. The backfill is not sufficient on its own:
+  reconcile timing leaves a window where a tenant created after the last
+  pass, but before the default ships, has no annotation and would read as
+  `ppe`. Version flip is gated on a **barrier**: the default does not take
+  effect until a verification step confirms that no `AITenant` lacks the
+  annotation, and any `AITenant` created after that check receives an explicit
+  annotation before it can select an engine. Existing tenants keep RHCL until
+  they are explicitly migrated.
 - **Per-tenant cut-over:** flip the annotation to `ppe`, or remove it entirely
   once absent-means-`ppe` is live.
 - **End state:** the annotation is gone; absent means `ppe`.
@@ -230,7 +240,7 @@ Limiting / QoS). KServe and Istio→Praxis gateway items stay in Non-Goals.
 | Metadata callouts | Authorino HTTP → maas-api select/validate | Available as `metadata/http` in PPE 0.8.0. OAuth caching and revalidation merged after 0.8.0. | [policy#184](https://github.com/praxis-proxy/policy/issues/184); [PR #427](https://github.com/praxis-proxy/policy/pull/427) |
 | Rego / OPA authz | maas-controller generates **Rego v0** today | PPE expects Rego **v1**; transpiler / generator must migrate | **Control-plane work** (no dedicated upstream issue found) |
 | Equivalence demo | Live AuthPolicy on RHCL | Sample PPE policy proving parity with existing AuthPolicy | Reference: [#195](https://github.com/praxis-proxy/policy/issues/195); demo: [#348](https://github.com/praxis-proxy/policy/issues/348) |
-| Hot reload on config change | Kuadrant reconciles continuously | Required: policy / filter-chain changes apply without a pod roll; Deployment roll is a fallback **for secret changes only** | [policy#303](https://github.com/praxis-proxy/policy/issues/303) |
+| Hot reload on config change | Kuadrant reconciles continuously | Required: policy / filter-chain changes apply without a pod roll; Deployment roll is a fallback **for secret changes only** | [policy#303](https://github.com/praxis-proxy/policy/issues/303) (plugin lifecycle); [PR #291](https://github.com/praxis-proxy/policy/pull/291) (secret reload) |
 
 TokenReview + SAR is **required, period** — PPE does not ship as the inference
 default without it. No shipping with missing requirements.
@@ -274,7 +284,7 @@ separately from request RL.
 - Opaque OAuth2 token introspection (MaaS surfaces are JWT or API key).
 - mTLS / HMAC Authorino identities (unused by MaaS today).
 - Response-body policy in PPE (stays in payload filters).
-- Secret hot-reload without restart (Deployment roll OK for first cut; [#303](https://github.com/praxis-proxy/policy/issues/303) still desired for policy document reload).
+- Secret hot-reload without restart (Deployment roll OK for first cut; [PR #291](https://github.com/praxis-proxy/policy/pull/291) covers secret reload, but some binding changes still need reinitialization).
 
 ## Security and Privacy Considerations
 
@@ -332,7 +342,7 @@ be a confused deputy from the public listener).
 
 ## Open product decisions
 
-1. Who renders the PPE document long-term, and when the writer moves from ConfigMap to `Policy` / AI Gateway CRDs (recommend authpolicy-transpiler path for migration). Clarify ODH AI Gateway controller vs `gateway-controller` CR ownership.
+1. Who renders the PPE document long-term, and when the writer moves from ConfigMap to `Policy` / AI Gateway CRDs. Migration to PPE config is the MaaS / AI Gateway controller's responsibility: Praxis/PPE does not provide a migration path, and there is no maintained AuthPolicy transpiler to rely on. Clarify ODH AI Gateway controller vs `gateway-controller` CR ownership.
 2. Shared rate-limit store: connect PPE to the existing RHCL Limitador Redis instance (preferred — no counter migration), or a new store with a **migration plan supplied by Praxis** ([#203](https://github.com/praxis-proxy/policy/issues/203)).
 3. Long-term maas-api: HTTP directory vs absorbed vs PIP ([#184](https://github.com/praxis-proxy/policy/issues/184)).
 4. FIPS: ship non-FIPS PPE path, or block FIPS tenants on RHCL until a FIPS policy build exists.
@@ -347,12 +357,15 @@ be a confused deputy from the public listener).
 
 ## Future plans
 
-- **PPE token minting** ([policy#380](https://github.com/praxis-proxy/policy/issues/380)):
-  PPE plans credential injection and token minting. MaaS API already mints the
-  keys / tokens in use; moving to PPE-minted tokens is a future option, not
-  expected in 3.7. If it happens, it needs a migration plan agreed with the
-  Praxis side so live credentials carry over without breaking clients — keep
-  this coordinated, since MaaS is already minting tokens today.
+- **PPE token minting:** PPE plans credential injection and token minting.
+  Credential injection and rotation are tracked separately
+  ([policy#380](https://github.com/praxis-proxy/policy/issues/380);
+  [PR #415](https://github.com/praxis-proxy/policy/pull/415)). Token minting
+  needs its own tracker; none exists yet. MaaS API already mints the keys /
+  tokens in use; moving to PPE-minted tokens is a future option, not expected
+  in 3.7. If it happens, it needs a migration plan agreed with the Praxis side
+  so live credentials carry over without breaking clients — keep this
+  coordinated, since MaaS is already minting tokens today.
 
 ## Alternatives
 
