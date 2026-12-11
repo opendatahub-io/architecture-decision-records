@@ -72,7 +72,7 @@ Currently, MaaS and KServe integrate through the HTTPRoute and not through a def
 - Replacing `MaaSModelRef` as the object users write, or defining the `ModelProvider` API.
 - Weighted routing between services in the first step. The weights stay on the service and KServe publishes them in status, so they are available when Praxis routes by weight.
 - An ingress without Gateway API. The tenant Gateway stays in front of the proxy.
-- Per-model path URLs of the form `/<namespace>/<name>/v1/...` through Praxis.
+- Per-model path URLs of the form `/<namespace>/<name>/v1/...` or `/publishers/<namespace>/models/<model>/...` through Praxis.
 - Moving a single model. The unit of the cut-over is the tenant.
 
 ## How
@@ -223,7 +223,7 @@ The table lists the relationships that change between the current setup, the two
 | Routing entry for a model | HTTPRoute, created by KServe | `ModelProvider`, created by KServe | `ModelProvider`, created by MaaS | Routing inline in the tenant's `Proxy`, written by MaaS |
 | Its owner | `LLMInferenceService`, through an `ownerReference` | None. The service is in another namespace | MaaS, through the finalizer on `MaaSModelRef` | The `Proxy`, which MaaS owns |
 | Its writers | KServe for the spec, Istio for the status | KServe for the spec, MaaS and `gateway-controller` for the status | MaaS for the spec, `gateway-controller` for the status | MaaS for the spec, `gateway-controller` for the status |
-| Source of the tenant | `MaaSModelRef.spec.tenantRef`, or the route's parent Gateway | A lookup "through gatewayRef" from the service, not defined | `MaaSModelRef.spec.tenantRef` | `MaaSModelRef.spec.tenantRef` |
+| Source of the tenant | `MaaSModelRef.spec.tenantRef`, or the route's parent Gateway | A lookup "through gatewayRef" from the service, not defined | `MaaSModelRef.spec.tenantRef`, or the `gateway.refs` of the service | `MaaSModelRef.spec.tenantRef`, or the `gateway.refs` of the service |
 | What MaaS reads from KServe | The HTTPRoute and the service status | Not specified | The service status only | The service status only |
 | What KServe has to know | The tenant Gateway | The tenant, and the Praxis `ModelProvider` type | Nothing new | Nothing new |
 | Per-model token limit | `TokenRateLimitPolicy` owned by the HTTPRoute | Rules in the `Policy` | Rules in the `Policy` | Rules in the `Policy` |
