@@ -67,13 +67,14 @@ Currently, MaaS and KServe integrate through the HTTPRoute and not through a def
 
 - The move to Praxis itself. It is the starting point and is not decided here.
 - Services that are not published through MaaS. How they are served is open and is not decided here.
-- The routing of external models. It is a MaaS concern, described in [External models](https://bartoszmajsak.github.io/kserve-praxis-integration/external-models.html).
+- The routing of external models. It is a MaaS concern, described in [External models](https://bartoszmajsak.github.io/kserve-praxis-integration/external-models.html) and drafted as a separate decision in [`architecture-decision-records#191`](https://github.com/opendatahub-io/architecture-decision-records/pull/191).
 - Gateway API support in Praxis, or a translation of the HTTPRoute that KServe generates.
 - Replacing `MaaSModelRef` as the object users write, or defining the `ModelProvider` API.
 - Weighted routing between services in the first step. The weights stay on the service and KServe publishes them in status, so they are available when Praxis routes by weight.
 - An ingress without Gateway API. The tenant Gateway stays in front of the proxy.
 - Per-model path URLs of the form `/<namespace>/<name>/v1/...` or `/publishers/<namespace>/models/<model>/...` through Praxis.
 - Moving a single model. The unit of the cut-over is the tenant.
+- The migration of a tenant: its stages, the cut-over and the rollback. They are described in [Migration](https://bartoszmajsak.github.io/kserve-praxis-integration/migration.html) and are to be decided in a separate ADR.
 
 ## How
 
