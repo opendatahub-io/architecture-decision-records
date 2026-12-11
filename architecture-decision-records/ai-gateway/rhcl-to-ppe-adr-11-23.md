@@ -262,8 +262,8 @@ separately from request RL.
 
 | Gap | Why it matters | Suggested home | Notes |
 | :---- | :---- | :---- | :---- |
-| **Limitador gRPC client for request rate limits** (reuse standalone Limitador as-is) | #127 / #203 assume an **embedded** store the host injects — not a remote gRPC client to the existing RHCL Limitador Deployment. | `praxis-proxy/policy` | Optional if Valkey/Redis via #127 is the accepted shared-counter answer. |
-| **FIPS-compatible `policy-engine` build** | Stock FIPS praxis-extproc **excludes** `policy-engine` by design ([docs/fips.md](https://github.com/opendatahub-io/praxis-extproc/blob/main/docs/fips.md)) | Product / `opendatahub-io/praxis-extproc` (and possibly praxis-proxy/ai) | POC used a custom non-FIPS image — not a product exit. |
+| **Limitador gRPC client for request rate limits** (reuse standalone Limitador as-is) | #127 covers host-injected stores; #203 covers Redis client alignment — neither adds a remote gRPC client to the existing RHCL Limitador Deployment. | `praxis-proxy/policy` | Optional if Valkey/Redis via #127 is the accepted shared-counter answer. |
+| **FIPS-compatible `policy-engine` build** | Stock FIPS praxis-extproc **excludes** `policy-engine` by design ([docs/fips.md](https://github.com/opendatahub-io/praxis-extproc/blob/main/docs/fips.md)). PPE itself supports FIPS hashing and OpenSSL JWT verification ([PPE FIPS docs](https://github.com/praxis-proxy/policy/blob/main/docs/content/guides/fips.md)). | Product / `opendatahub-io/praxis-extproc` (and possibly praxis-proxy/ai) | POC used a custom non-FIPS image — not a product exit. |
 | **Report quota usage** | New QoS/accounting requirement when PPE owns limits | `praxis-proxy/policy` or Tokenomics | Unfiled. |
 | **Rego v0 → v1** in maas-controller / transpiler | Generated AuthPolicy Rego is v0; PPE wants v1 | MaaS control plane (+ PPE docs if semantics differ) | Unfiled as a dedicated issue. |
 | **InferenceObjective / priority header** | QoS hint today must not disappear with RHCL | Host filter or PPE assertions | Confirm current RHCL/Authorino owner before filing. |
