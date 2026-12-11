@@ -112,7 +112,7 @@ Sidecar interception alone does **not** enforce the provider allowlist. Under Is
 ### Who does what, and why
 
 - The user writes the same `ExternalModel` / `ExternalProvider` as today. Spec needs no new required field for the first step.
-- **`ai-gateway-controller`** resolves providers and Secrets, publishes resolved routing facts on `ExternalModel` status, and retains SE/DR until the Praxis egress requirement is met.
+- **`ai-gateway-controller`** resolves providers and Secrets, publishes resolved routing facts on `ExternalModel` status, and retains SE/DR until the Praxis egress requirement is met. Before publishing routing facts or provisioning credentials for a Gateway attachment, the controller verifies that the serving listener’s `allowedRoutes` admits the model namespace. If admission is revoked, it withdraws the attachment and its attachment-specific credential access even if that revision was previously applied.
 - **MaaS** is the sole writer of the tenant `Proxy`: it reads `ExternalModel` status, writes / removes the routing entries, rejects model-ID collisions between KServe and external models, generates auth and per-model limits that do not attach to a route, fills `MaaSModelRef` endpoint from the tenant ingress host, and continues to own subscriptions. `ai-gateway-controller` sets Ready on `ExternalModel` once MaaS reports the routing entry applied — no HTTPRoute condition.
 - **`gateway-controller`** renders `Proxy` + `Policy`.
 - The tenant Gateway remains the entry hostname clients already use; it forwards to the proxy.
