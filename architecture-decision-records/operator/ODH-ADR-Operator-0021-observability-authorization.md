@@ -64,12 +64,12 @@ flowchart LR
     browser([Browser]):::terminator
     perses[Perses<br/>datasource proxy]:::general
     gw[RHOAI API Gateway<br/>authN]:::general
-    o11y[o11y-authorizor (PEP)<br/>reverse proxy]:::general
+    o11y["o11y-authorizor (PEP)<br/>reverse proxy"]:::general
     backends([o11y backends<br/>Prometheus / Tempo / Thanos / Loki]):::terminator
-    opa{{opa (PDP)<br/>embedded library}}:::decision
-    pap[o11y-authorizor policy bundle (PAP)<br/>embedded Rego]:::policy
-    pip[RHOAI API Gateway headers (PIP)]:::policy
-    sar[Kubernetes SubjectAccessReview (PIP)]:::policy
+    opa{{"opa (PDP)<br/>embedded library"}}:::decision
+    pap["o11y-authorizor policy bundle (PAP)<br/>embedded Rego"]:::policy
+    pip["RHOAI API Gateway headers (PIP)"]:::policy
+    sar["Kubernetes SubjectAccessReview (PIP)"]:::policy
 
     browser --> perses
     perses --> gw
