@@ -14,6 +14,9 @@
 
 ## What
 
+Related: [ODH-ADR-Operator-0021](../operator/ODH-ADR-Operator-0021-observability-authorization.md) generalizes this scoping design into the o11y-authorizor architecture.
+
+
 Current usage-log access requires Kubernetes authentication.
 This ADR extends the ODH-ADR-MS-0008 consumer portal for AI Grid and standard RHOAI consumer users.
 Those users can access usage logs through OIDC without Kubernetes accounts.
