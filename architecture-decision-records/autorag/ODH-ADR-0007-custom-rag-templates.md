@@ -33,12 +33,13 @@ The first version supports independent benchmark questions and a single final te
 | `custom_rag_config` | One endpoint configuration, with its base request, schema additions, and evidence rules. |
 | `search_space_config` | Optional finite candidate choices for that base request. |
 | `test_data_secret_name`, `test_data_bucket_name`, `test_data_key` | Benchmark access and location. See [ADR 0002](./ODH-ADR-0002-experiment-settings.md#benchmark-json). |
-| `maas_secret_name` | Authorized MaaS Connection required when Ragas or another model-backed evaluator is enabled. Supplies `MAAS_BASE_URL` and `MAAS_API_KEY`. See [ADR 0002](./ODH-ADR-0002-experiment-settings.md#connections). |
-| `evaluator_llm_model_id` | MaaS model ID required when an enabled metric uses an LLM judge. |
-| `evaluator_embedding_model_id` | MaaS model ID required when an enabled metric uses embeddings, such as Ragas answer relevancy. |
+| `eval_embedding_secret_name` | Optional Secret for the evaluation embedding model served through an OpenAI-compatible MaaS gateway or a directly hosted OpenAI-compatible endpoint. Omit it to skip metrics that require embeddings, such as Ragas answer relevancy. |
+| `eval_llm_secret_name` | Secret for the evaluation LLM served through an OpenAI-compatible MaaS gateway or a directly hosted OpenAI-compatible endpoint. Required when a metric eligible for the run makes LLM calls. |
 | `optimization_metric`, `optimization_max_rag_patterns` | Evaluation objective and candidate budget. See [ADR 0005](./ODH-ADR-0005-rag-pattern-evaluation.md). |
 
-Supply the MaaS Connection and the model IDs required by the enabled metrics as pipeline inputs. AutoRAG uses the same evaluator models for every candidate in the experiment. `custom_rag_config.request.model` belongs to the RAG endpoint's request, and `custom_rag_secret_name` supplies that endpoint's Connection. Runs using only evaluators that make no model calls can omit the MaaS Connection and both evaluator model IDs.
+Use authorized model Secrets from the run's namespace. Both endpoint types use `OPENAI_BASE_URL` for the API base URL and `OPENAI_MODEL` for the model ID. Authenticated endpoints also require `OPENAI_API_KEY`. The LLM and embedding Secrets can point to the same MaaS gateway and each specify the model ID for its role. [ADR 0002 model Secrets](./ODH-ADR-0002-experiment-settings.md#model-secrets)
+
+Runs using only evaluators that make no model calls can omit both model Secret inputs. AutoRAG uses the same evaluator models for every candidate in the experiment. `custom_rag_config.request.model` belongs to the RAG endpoint's request, and `custom_rag_secret_name` supplies that endpoint's Connection.
 
 ### Required endpoint contract
 
@@ -91,11 +92,11 @@ For a configuration that declares evidence, each response must include at least 
 
 Hosted web search commonly returns URL citations and source lists. If those are the only evidence, the configuration cannot support metrics such as Faithfulness or Context Precision. The endpoint or proxy must expose the actual retrieved passages and their benchmark document identities to enable those metrics. [Web search citations and sources](https://developers.openai.com/api/docs/guides/tools-web-search)
 
-AutoRAG computes evaluator scores locally. A composite objective is eligible only if the configuration and benchmark provide the inputs required by all of its constituent metrics. Unavailable usage is recorded as unavailable.
+AutoRAG computes evaluator scores locally. When `eval_embedding_secret_name` is omitted, AutoRAG skips metrics that require embeddings and computes the remaining eligible metrics. A composite objective is eligible only if the configuration and benchmark provide the inputs required by all of its constituent metrics. Unavailable usage is recorded as unavailable.
 
 ### Preflight and failures
 
-Validate the contract, search space, and metric eligibility locally. Reject a missing MaaS Connection or required evaluator model ID when a model-backed evaluator is enabled. Verify the configured IDs are available for their respective roles through the MaaS Connection before probing the RAG endpoint. Preflight sends the same representative benchmark question for the first 10 requests in the normalized candidate sequence, or every request if the sequence is shorter. A fixed run probes its base request. Preflight checks endpoint access, final-answer conformance, and declared evidence. The pipeline records which candidates were probed and their results.
+Validate the contract, search space, and metric eligibility locally. Reject an `optimization_metric` that requires a skipped metric, including a composite with a skipped constituent. Validate the Secrets for the models used by the remaining metrics, and reject a missing LLM Secret if any of those metrics makes LLM calls. Before probing the RAG endpoint, verify that each model supports its required role at the endpoint configured in its Secret. Preflight sends the same representative benchmark question for the first 10 requests in the normalized candidate sequence, or every request if the sequence is shorter. A fixed run probes its base request. Preflight checks endpoint access, final-answer conformance, and declared evidence. The pipeline records which candidates were probed and their results.
 
 Request timeouts, concurrency, and retries are pipeline execution settings. Retry transient failures within the execution budget. A candidate that fails preflight is recorded and excluded. Unprobed candidates remain eligible for evaluation. Preflight calls are separate from benchmark scoring and do not count toward `optimization_max_rag_patterns`.
 

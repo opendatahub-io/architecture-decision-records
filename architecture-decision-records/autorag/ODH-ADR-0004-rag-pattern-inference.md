@@ -67,6 +67,7 @@ pattern.json
 │   ├── chunking (method, chunk_size, chunk_overlap, include_metadata)
 │   ├── embedding (model_id, embedding_params)
 │   ├── graph_extraction (graph only)
+│   ├── agentic (optional runtime controls)
 │   ├── retrieval (method, number_of_chunks, search_mode;
 │   │              hybrid: ranker_strategy, ranker_k, ranker_alpha;
 │   │              graph: profile-specific controls)
@@ -74,7 +75,7 @@ pattern.json
 ├── indexing
 │   └── pipeline_spec (pipeline_name, parameters, overrides_allowed)
 ├── inference
-│   └── runtime_spec (framework, protocol, image, connections)
+│   └── runtime_spec (framework, protocol, image, connections, config_map)
 └── evaluation
     └── metrics[] (evaluator, name, description, scores, optimization_metric)
 ```
@@ -84,12 +85,14 @@ pattern.json
 | `identity` | Pattern name, `template_id`, optimization iteration, and provenance. |
 | `settings` | The selected store, chunking, embedding, retrieval, generation, and template-specific settings. |
 | `indexing` | The managed indexing workflow and its pattern-derived, non-secret inputs. |
-| `inference` | Runtime requirements and connection references for retrieve-and-generate consumers. |
+| `inference` | Runtime requirements, connection references, and the ConfigMap inputs for retrieve-and-generate consumers. |
 | `evaluation` | Aggregate metric values and references to detailed evaluation output. |
 
 `template_id` is required by the Dashboard, indexing, and serving. Its supported values and profile semantics are defined in [ODH-ADR-0003](ODH-ADR-0003-rag-templates.md).
 
 `settings` is the common source for both downstream stages: indexing uses the selected store, chunking, embedding, and extraction settings; inference uses the selected store, retrieval, and generation settings. The originating optimization run's `preset` is copied into `indexing.pipeline_spec.parameters` so full-corpus indexing uses the same preset-defined extraction behavior. Any consumer override must be explicitly permitted by the template, non-secret, and recorded with the request. `pattern.json` may contain connection references, but never connection material.
+
+`inference.runtime_spec.config_map` declares the key under the ConfigMap's `data` and the fields from `pattern.json` that supply its contents. `pattern_fields` uses dot-separated paths relative to the root of `pattern.json`. It includes the template ID, selected serving settings, and `inference.runtime_spec.connections`. The deployment includes template-specific settings such as `settings.agentic` when present. Connection fields carry Secret names. Credentials stay in Kubernetes Secrets. [Example ODH deployment](https://github.com/opendatahub-io/pipelines-components/blob/main/pipelines/training/autorag/documents_rag_optimization_pipeline/inference/README.md#1-configuration)
 
 ### Proposed model connections
 
@@ -128,6 +131,9 @@ This example shows a MaaS pattern using the existing connection fields.
         "embedding_dimension": 1024,
         "context_length": 1015
       }
+    },
+    "agentic": {
+      "enable_context_compression": true
     },
     "retrieval": {
       "method": "simple",
@@ -180,6 +186,18 @@ This example shows a MaaS pattern using the existing connection fields.
       "connections": {
         "maas_secret_name": "maas",
         "db_secret_name": "milvus"
+      },
+      "config_map": {
+        "data_key": "agent_config.json",
+        "pattern_fields": [
+          "template_id",
+          "settings.store_binding",
+          "settings.embedding",
+          "settings.retrieval",
+          "settings.generation",
+          "settings.agentic",
+          "inference.runtime_spec.connections"
+        ]
       }
     }
   },
@@ -209,7 +227,7 @@ The indexing contract carries graph extraction as `graph_extraction_config`; it 
 
 ## Retrieve and generation
 
-Retrieve-and-generate consumers use a selected pattern to configure a Responses-compatible endpoint. One-click deployment mounts that pattern as the immutable baseline configuration; the request carries the user's input and only explicitly permitted, non-secret overrides. This supports the Dashboard test experience as well as generated or custom clients.
+Retrieve-and-generate consumers use a selected pattern to configure a Responses-compatible endpoint. One-click deployment uses a read-only runtime configuration derived from that pattern. The request carries the user's input and only explicitly permitted, non-secret overrides. This supports the Dashboard test experience as well as generated or custom clients.
 
 The Dashboard and generated helpers initialize a deployment from the selected pattern. The serving application resolves model and database connections from its deployment configuration. See [proposed model connections](#proposed-model-connections) for direct endpoint handling. Requests must not contain connection material. Runtime-specific request formats and generated-client details belong to the relevant consumer documentation.
 
@@ -226,7 +244,7 @@ AutoRAG provides the following supported ways to consume a selected pattern. Eac
 
 The indexing notebook is the corresponding full-corpus indexing helper. Generated notebooks, starter kits, and the default deployment must preserve the selected pattern settings; they may expose only allowed non-secret overrides.
 
-One-click deployment exposes the same Responses-compatible API and mounts the selected `pattern.json` read-only as its baseline configuration. The deployed application uses that pattern for the model, store binding, embedding model, retrieval controls, and prompt defaults. Deployment injects model and database credentials only through Secret references (for example, `secretKeyRef`, `envFrom`, or a mounted Secret). `SandboxClaim.spec.env` is limited to non-secret values.
+One-click deployment exposes the same Responses-compatible API and mounts the runtime configuration derived from `inference.runtime_spec.config_map` read-only. Model and database credentials come from the referenced Kubernetes Secrets. `SandboxClaim.spec.env` is limited to non-secret values.
 
 #### Responses-compatible request
 
