@@ -48,7 +48,7 @@ Usage metering and budget enforcement is a major feature of AI Gateway and a ver
 * Pacing (spend-rate policies such as daily sub-limits derived from a monthly budget). The architecture supports it in the Metering Service without changes to Praxis or the object model, but it is out of scope for the initial implementation.
 * Overage fallback levels (`group`, `organization`, `tenant`). The initial implementation supports only `soft` overage — charging the same budget past its limit. Fallback levels require resolving which fallback budget applies from group and organization membership that is only known at request time, which significantly complicates policy resolution, accounting, and flag computation. The flag schema and the admission contract are designed so fallback levels could be added later without changes to Praxis.
 * Multiple tenants per gateway. The initial implementation supports one tenant per gateway. Multi-tenant gateways may be considered in later releases.
-* Distributed tokenomics across multiple clusters. This ADR assumes a single-cluster deployment. Federated budget enforcement, cross-cluster balance synchronization, and multi-cluster usage aggregation are not addressed.
+* Distributed tokenomics across multiple clusters. This ADR assumes a single-cluster deployment. Federated budget enforcement, cross-cluster budget state synchronization, and multi-cluster usage aggregation are not addressed.
 
 ## How
 
@@ -95,9 +95,9 @@ flowchart LR
 
 Notes:
 - The Praxis pod runs Praxis and the OTEL Collector; no budget component runs alongside the proxy.
-- Praxis is the PEP (Policy Enforcement Point), and its entire budget input is an admission flag maintained in Redis by the Metering Service. Policy resolution, rate matching, cost computation, balance updates, and period renewal all happen in the Metering Service.
+- Praxis is the PEP (Policy Enforcement Point), and its entire budget input is an admission flag maintained in Redis by the Metering Service. Policy resolution, rate matching, cost computation, counter updates, and period rollover all happen in the Metering Service.
 - Praxis reads that flag through a crate published by the Metering Service. The crate owns the Redis key layout, value encoding, and key escaping, so no Praxis code names a key, and a layout change does not require a Praxis release.
-- Redis/Valkey holds the admission flags Praxis reads, plus the balance counters the Metering Service derives those flags from. The Metering Service is the only writer; Praxis reads with a shared read-only credential. Configuration objects (policies, rates, budget definitions) are never stored in Redis.
+- Redis/Valkey holds the admission flags Praxis reads, plus the consumed counters the Metering Service derives those flags from. The Metering Service is the only writer; Praxis reads with a shared read-only credential. Configuration objects (policies, rates, budget definitions) are never stored in Redis.
 - Accounting is asynchronous: Praxis emits a usage event after the response, and the Metering Service prices and persists it. Enforcement therefore reflects state as of the last accounted event rather than the current request (see [Admission Contract](#admission-contract)).
 - To limit the number of dependencies, this proposal does not assume the existence of a pub/sub system such as Kafka. However, adding one later can be considered as a mechanism to control back pressure and provide ordering for deduplication. The OTEL Collector could also be a candidate for deduplication, but this ADR does not prescribe an OTEL Collector design. We assume that an existing OTEL Collector is used and that it is at least capable of receiving the usage events and propagating them to both the SoR as OTEL logs and to the Metering Service as CloudEvents.
 
@@ -180,7 +180,7 @@ On startup, Praxis needs no budget initialization at all. It reads flags per req
 
 | Store | Data | Role |
 |---|---|---|
-| Redis | Admission flags, balance counters | Flags read by Praxis at admission and the balances the Metering Service derives them from. Written only by the Metering Service |
+| Redis | Admission flags, consumed counters | Flags read by Praxis at admission and the counters the Metering Service derives them from. Written only by the Metering Service |
 | Metering Service | Policies, rates, budgets, rate history, consumption | Authoritative source for all budget state. Serves the management and metering APIs and owns the accounting loop |
 | Postgres | Definitions, usage ledger, rate history | Durable store behind the Metering Service (or the provider's own store in federated mode) |
 
@@ -194,7 +194,7 @@ Consumption data is the only accounting input. Praxis emits an OTEL Log after ea
 |---|---|
 | Redis unavailable | Praxis cannot read flags and applies its configured fail-open or fail-closed behavior (see [Open Questions](#open-questions)). Accounting is unaffected — the Metering Service keeps ingesting. On reconnect it republishes the full flag set, including after a data loss |
 | Metering Service unavailable | Flags freeze at their last values and usage events buffer in the collector. A prolonged outage can both admit traffic that should now be denied and deny traffic whose budget was since topped up. State converges when the service recovers and republishes |
-| Usage event lost | Balance and flags under-count that request until reconciliation rebuilds them from the ledger. Enforcement is wrong in the permissive direction until then |
+| Usage event lost | Counters and flags under-count that request until reconciliation rebuilds them from the ledger. Enforcement is wrong in the permissive direction until then |
 
 
 #### Multi-Tenancy
@@ -277,7 +277,7 @@ Pure capacity definition — how much BU and when it resets. No subject, no enfo
 | Field | Type | Description |
 |---|---|---|
 | `name` | string | Unique identifier for this budget |
-| `limit` | integer | BU capacity for each period |
+| `limit` | integer | BU capacity for each period. One shared capacity by default; applied independently to each resolved user when a BudgetPolicy sets `allocation: per_subject` |
 | `period.start` | timestamp | UTC anchor for period calculation |
 | `period.duration` | duration | Fixed period length (e.g., `P1M`, `P3M`, `P7D`) |
 | `renewal` | one of | Reset behavior at period boundary |
@@ -286,12 +286,12 @@ Pure capacity definition — how much BU and when it resets. No subject, no enfo
 
 | Variant | Fields | Description |
 |---|---|---|
-| `drain` | — | Use it or lose it; balance resets to `limit` each period |
+| `drain` | — | Use it or lose it; consumption resets to zero and capacity returns to `limit` each period |
 | `rollover` | `max_carry` (optional) | Unused BU carry forward, optionally capped |
 
 #### BudgetPolicy
 
-Binds one or more subjects to a budget with a rate table and optional overage behavior. A policy can list multiple subjects — all share the same budget, rate, and overage configuration. When per-subject customization is needed (different rates or overage behavior), create separate policies.
+Binds one or more subjects to a budget with a rate table and optional overage behavior. With the default `shared` allocation, all subjects in the policy share the same budget, rate, and overage configuration. With `allocation: per_subject`, the subjects list is an eligibility predicate and each resolved end user gets an independent balance of the budget's `limit`. When per-subject customization of rates or overage is needed, create separate policies.
 
 | Field | Type | Description |
 |---|---|---|
@@ -300,8 +300,9 @@ Binds one or more subjects to a budget with a rate table and optional overage be
 | `subjects` | list | One or more subjects (see below) |
 | `subjects[].kind` | one of | `user`, `group`, `organization`, or `tenant` |
 | `subjects[].name` | string | Identity of the subject. For `group` subjects, the name may be qualified with an organization prefix (`org/group`) to restrict the policy to a specific organization — see [Group and Organization Scoping](#group-and-organization-scoping). An unqualified group name matches the group regardless of organization |
+| `allocation` | optional, one of | How the Budget `limit` is applied to the policy's subjects. `shared` (default) — every subject draws from one balance. `per_subject` — each resolved end user draws from an independent balance of `limit`. See [Per-subject allocation](#per-subject-allocation) |
 | `overage` | optional | Overage behavior when the budget is exhausted. Only `soft` is supported in the initial implementation (see below) |
-| `deduct_overage` | optional, boolean | If true, any overage from the previous period is deducted from the next period's balance at renewal. Defaults to false |
+| `deduct_overage` | optional, boolean | If true, any overage from the previous period reduces the next period's effective limit. Defaults to false |
 
 If `overage` is absent, enforcement is **hard** — requests are rejected with 429 when the budget is exceeded.
 
@@ -313,6 +314,32 @@ If `overage` is absent, enforcement is **hard** — requests are rejected with 4
 
 Fallback overage levels — charging a group-, organization-, or tenant-level budget once the subject's own is exhausted — are not supported in the initial implementation (see Non-Goals). Resolving which fallback budget applies depends on group and organization membership that is only known at request time, which makes policy resolution and accounting significantly more complex for a benefit that soft overage already covers in the common case.
 
+#### Per-subject allocation
+
+`allocation: per_subject` turns one BudgetPolicy into one independent balance per resolved end user. The policy's `subjects` list is an eligibility predicate, not a list of balance owners: a group, organization, or tenant subject selects every request whose identity matches, and each such request is charged to a balance identified by the event's `user`.
+
+Example — give every member of `accounting` 300 BU per month:
+
+```json
+{
+  "budget_ref": "accounting-member-monthly",
+  "rate_ref": "standard",
+  "allocation": "per_subject",
+  "subjects": [{"kind": "group", "name": "accounting"}]
+}
+```
+
+With `Budget.limit = 300` and `period.duration = P1M`, every accounting member gets their own 300 BU balance per period. This is different from a `shared` policy on the same group, which gives the entire group one 300 BU balance.
+
+Rules:
+
+- The counter owner is always the event's `user` identity. A `per_subject` policy on a `group`, `organization`, or `tenant` subject does not create a balance at that subject level; the subject only decides who is eligible.
+- A `user` subject under `per_subject` is a single-user policy. It is valid but adds nothing over `shared`.
+- `per_subject` requires a non-empty `identity.user` at accounting time. If the event carries no user, that policy is not charged and the Metering Service records an ingest error; it never falls back to a shared counter.
+- A budget must not be referenced by both `shared` and `per_subject` policies. The two modes have different counter identities, so mixing them on one `budget_ref` is rejected at policy creation (see [Validation Rules](#validation-rules)).
+- A `per_subject` policy replaces the shared pool for that subject. It does not supplement a group's shared budget: if both exist, both charge, and the most restrictive admission outcome applies.
+- Total committed capacity is `limit × distinct users`, which is not known at policy creation time. The service does not enforce a cap on that product.
+
 
 #### Budget Units (BU) as the Accounting Abstraction
 
@@ -320,10 +347,10 @@ Budget Units are an important simplification from actual currency and reinforce 
 
 A budget becomes straightforward:
 
-- Budget limit: 100,000 BU per 30-day period
+- Budget limit: 100,000 BU per 30-day period (one shared capacity, or 100,000 BU per user under `per_subject`)
 - Each model has a BU rate table (potentially different per tenant/group)
 - Consumption = tokens used * BU rate for that token type and model
-- Remaining = limit - total consumption in BU
+- Remaining = effective limit - total consumption in BU for that counter
 
 
 ### Separation of Concerns: Rate Limiting vs Budget Enforcement
@@ -369,8 +396,8 @@ New cost keys (e.g., `image_count`, `tool_calls`, `video_seconds`) can be added 
 
 **Guards:**
 
-- **Negative values.** Usage counts and rate costs must be non-negative integers. A negative token count or a negative rate would add units back to a budget, effectively crediting the subject for making requests. The Metering Service must reject usage events with negative counts and reject rate table entries with negative costs at validation time. The computed per-event `cost_bu` is always >= 0. Note: the **balance counter** in Redis can and will go negative — that is overage, not an error. How negative balances are handled at renewal depends on the budget's renewal type and the policy's `deduct_overage` setting (see [Overage Tracking and Period Carry-Forward](#overage-tracking-and-period-carry-forward)).
-- **Overflow.** The per-charge `bu_cost` column (in `usage_charges`) is a `bigint` (signed 64-bit, max ~9.2 × 10¹⁸). A single event cannot realistically overflow this — even 1 billion tokens at a rate of 1 billion BU per token produces 10¹⁸, which fits. However, the Metering Service should check for arithmetic overflow during cost computation and reject the event with an error rather than silently wrapping. Balance counters in Redis (also 64-bit signed integers) have the same range; cumulative spend across a budget's lifetime could approach the limit only with extreme rate values, in which case the operator should use smaller BU weights.
+- **Negative values.** Usage counts and rate costs must be non-negative integers. A negative token count or a negative rate would add units back to a budget, effectively crediting the subject for making requests. The Metering Service must reject usage events with negative counts and reject rate table entries with negative costs at validation time. The computed per-event `cost_bu` is always >= 0. Note: a **consumed counter** in Redis can and will exceed its effective limit — that excess is overage, not an error. How overage affects the next period depends on the budget's renewal type and the policy's `deduct_overage` setting (see [Overage Tracking and Period Carry-Forward](#overage-tracking-and-period-carry-forward)).
+- **Overflow.** The per-charge `bu_cost` column (in `usage_charges`) is a `bigint` (signed 64-bit, max ~9.2 × 10¹⁸). A single event cannot realistically overflow this — even 1 billion tokens at a rate of 1 billion BU per token produces 10¹⁸, which fits. However, the Metering Service should check for arithmetic overflow during cost computation and reject the event with an error rather than silently wrapping. Consumed counters in Redis (also 64-bit signed integers) have the same range; cumulative spend across a budget's lifetime could approach the limit only with extreme rate values, in which case the operator should use smaller BU weights.
 
 Different subjects can have different rate tables assigned via their BudgetPolicy `rate_ref`. The same model costs different subjects different BU amounts. This makes the rate table a unified pricing and discount mechanism — no secondary discount logic is needed.
 
@@ -395,14 +422,14 @@ With this rate table, the formula `sum(usage[key] * rate.costs[key])` reduces to
 
 A subject can have **two policies**: one referencing a weighted rate table (e.g., `standard`) against a BU budget for cost control, and one referencing a unit-cost rate table (e.g., `token-counting`) against a token budget for capacity control. The Metering Service charges both and folds both into the same (identity, resource) admission flag using the most restrictive outcome, so Praxis does not need to know that two budgets exist.
 
-This means that token limits as defined in MaaSSubscription today can be expressed entirely within the existing budget object model — the same balances, flag-based admission, and period renewal logic apply without modification.
+This means that token limits as defined in MaaSSubscription today can be expressed entirely within the existing budget object model — the same counters, flag-based admission, and period rollover logic apply without modification.
 
 #### Relationship to MaaSSubscription
 
 A MaaSSubscription binds multiple subjects (users and groups) to multiple models with a shared token limit. The budget object model can express the same semantics — and more flexibly — using its existing primitives:
 
 - **Multiple models** are covered by the rate table's `items` list, which can contain entries for any number of models. An item with an empty resource map matches every resource, and keys left out of an item's map leave that dimension unconstrained.
-- **Multiple subjects sharing a budget** are expressed directly in a single BudgetPolicy's `subjects` list. All subjects in the policy share the same budget, rate, and overage configuration — analogous to a Kubernetes RoleBinding listing multiple subjects for the same role.
+- **Multiple subjects sharing a budget** are expressed directly in a single BudgetPolicy's `subjects` list. With the default `shared` allocation, all subjects in the policy share the same budget, rate, and overage configuration — analogous to a Kubernetes RoleBinding listing multiple subjects for the same role. With `per_subject`, the same list selects eligible identities while each resolved user gets an independent balance of `limit`.
 - **Token limits** are expressed via unit-cost rate tables as described above.
 
 The key advantage over MaaSSubscription is per-subject flexibility. When subjects need different rates or overage behavior against the same budget, separate BudgetPolicy objects are created — each with its own `rate_ref`. Alice can be on the `standard` rate while Bob is on the `discounted` rate, both drawing from the same shared budget pool. Subjects can also have individual BU budgets alongside shared token budgets. MaaSSubscription cannot express these distinctions.
@@ -420,7 +447,7 @@ Praxis needs an admission decision inside the request path, but that decision de
 
 The only synchronous interface between Praxis and the Metering Service is the admission read, exposed by a crate the Metering Service publishes. Praxis passes a typed identity and receives an admission state; the crate owns the storage layout, value encoding, and key escaping, so Praxis contains no key names and a layout change does not reach it. Usage flows the other way, as events.
 
-The crate models one admission flag per (identity object, resource) pair, aggregated across the budgets whose policies list that identity object as a subject:
+The crate models one admission flag per (identity object, resource) pair, aggregated across the budgets that charge that identity object:
 
 | Object | Value | Written by | Read by |
 |---|---|---|---|
@@ -433,7 +460,7 @@ The resource is identified by a deterministic hash of its key-value pairs (model
 
 The hash is computed from the resource exactly as Praxis resolved it, and that makes the read/write pairing an explicit contract: the map Praxis passes to the crate at admission must be the same map it emits in the usage event — the write side hashes the event's resource, the read side hashes the request's, and any divergence reads as an absent flag and fails open. Rate tables never contribute to the hash: a rate item's resource map is a matcher (a subset constraint), so an item `{model: opus-4.6}` governs events carrying `{model: opus-4.6, provider: anthropic}` while the flag key uses the event's full map. For the same reason the emitted map must be stable — the same model emitted with different dimensions fragments flags across hashes, and exhaustion under one variant does not deny requests carrying another. Praxis therefore resolves one canonical resource map per model.
 
-There is one flag per (identity object, resource) pair, not one per user. That matters because group and organization membership is only known at request time: the Metering Service never has to enumerate members, and Praxis already holds the memberships it needs for routing and authorization.
+There is one flag per (identity object, resource) pair, not one per budget. A shared budget attached to a group produces one group flag, so the Metering Service never has to enumerate members. A `per_subject` policy produces one user flag per user actually charged, created lazily from usage events — still without member enumeration. Praxis already holds the memberships it needs for routing and authorization.
 
 Each flag covers exactly one identity level: the user flag aggregates the budgets whose policies name that user as a subject, the group flag the policies naming that group, and so on. A flag does not fold in budgets attached at other identity levels — combining the levels is the reader's job, described next.
 
@@ -448,7 +475,7 @@ The most-restrictive fold mirrors accounting: every applicable budget — attach
 
 Absent state is not a failed read: absence means no budget applies at that identity level, and the fold simply ignores it. An error or timeout from the crate is what the operator's fail-open or fail-closed policy governs.
 
-That is the entire contract. Praxis performs no policy resolution, no rate lookup, no cost computation, and no balance arithmetic, and it never writes to Redis. The state is the outcome of policy resolution, not the state of a single budget: `over` is written only for policies configured with soft overage; hard enforcement writes `deny`.
+That is the entire contract. Praxis performs no policy resolution, no rate lookup, no cost computation, and no counter arithmetic, and it never writes to Redis. The state is the outcome of policy resolution, not the state of a single budget: `over` is written only for policies configured with soft overage; hard enforcement writes `deny`.
 
 #### Overshoot
 
@@ -470,7 +497,7 @@ This is accepted deliberately: the metering plane is a cost-control mechanism, n
 
 **Fleet coherence.** Every Praxis replica reads the same flags, so scaling the gateway adds readers, not writers, and each replica keeps no budget state.
 
-**Single writer.** All budget state has one owner, so balances and flags cannot drift apart.
+**Single writer.** All budget state has one owner, so counters and flags cannot drift apart.
 
 **Cost stays private.** The contract carries facts and a state, never prices. The Metering Service can change how it rates usage — tiers, volume discounts, provider-specific pricing — without Praxis or the flag schema changing.
 
@@ -484,7 +511,7 @@ This is accepted deliberately: the metering plane is a cost-control mechanism, n
 | Usage emission | Emit an OTEL Log with identity, resource, usage, and request id after the response — carrying the same identity and resource map that were passed to the admission crate, since the flags are keyed by their hashes |
 | Flag read failure | Apply the configured fail-open or fail-closed behavior |
 
-Everything else — BU rates, balances, policies, flag aggregation, overage, renewal, reconciliation, pacing — lives in the budget system.
+Everything else — BU rates, counters, policies, flag aggregation, overage, rollover, reconciliation, pacing — lives in the budget system.
 
 
 ### Identity Resolution
@@ -535,7 +562,7 @@ The budget flow has two phases: admission before dispatch (Praxis, via the flag)
 
 When a usage event arrives, the Metering Service resolves the budgets it charges through the following chain:
 
-1. **Identity → BudgetPolicies.** Match the subject's identity (user, groups, organization, tenant) against all policies' `subjects` lists. A user may match multiple policies — directly by name, via group/org membership, or via tenant. Every applicable budget is charged once; there is no precedence between identity levels. When two policies that share a budget both match, the `(usage_id, budget_ref)` idempotency marker collapses them into a single charge — the oldest of the policies prices the event, deterministically — and a warning is emitted at ingest when their computed costs differ (see [Validation Rules](#validation-rules)). The resulting admission states are folded most restrictively.
+1. **Identity → BudgetPolicies.** Match the subject's identity (user, groups, organization, tenant) against all policies' `subjects` lists. A user may match multiple policies — directly by name, via group/org membership, or via tenant. Every applicable budget is charged once; there is no precedence between identity levels. When two policies that share a budget both match, the `(usage_id, budget_ref, subject)` idempotency marker collapses them into a single charge — the oldest of the policies prices the event, deterministically — and a warning is emitted at ingest when their computed costs differ (see [Validation Rules](#validation-rules)). The resulting admission states are folded most restrictively. For a `per_subject` policy, the subject match only establishes eligibility; the charge targets the counter for the event's `user` in that budget's current period (see [Per-subject allocation](#per-subject-allocation)).
 
 2. **BudgetPolicy → Rate.** Each matched policy carries a `rate_ref`. The Metering Service looks up the corresponding Rate.
 
@@ -543,7 +570,7 @@ When a usage event arrives, the Metering Service resolves the budgets it charges
 
 4. **RateItem × Usage → BU cost.** The cost is computed as `sum(usage[key] * rateItem.costs[key])` for all keys present in the rate item's costs map.
 
-5. **BudgetPolicy → Budget → balance.** The policy's `budget_ref` identifies the Budget whose balance is charged. The Metering Service then recomputes the admission flag for every identity object the charge touches, so the flag reflects the new balance.
+5. **BudgetPolicy → Budget → counter.** The policy's `budget_ref` identifies the Budget whose counter is charged, and `allocation` identifies which counter: the shared counter for the budget's current period, or the counter for the event's user in that period when `allocation: per_subject`. The Metering Service then recomputes the admission flag for every identity object the charge touches, so the flag reflects the new consumption.
 
 All five steps are internal to the Metering Service. None of them happen in Praxis, and none of them happen before the request is admitted.
 
@@ -559,14 +586,14 @@ Praxis emits an OTEL Log with the actual usage. The OTEL Collector transforms it
 
 1. Prices the event against the rate version that was valid at `event.time`, so a rate change between the request and its ingestion cannot change what the request cost
 2. Appends the ledger rows for the request: one `usage` row for the event, plus one `usage_charges` row per budget charged
-3. Updates the balance for each charged budget
-4. Recomputes the admission flag for every identity object the charge touches, and writes the flags that changed
+3. Increments the consumed counter for each charged budget — the shared counter, or the event user's counter for a `per_subject` policy
+4. Recomputes the admission flag for every identity object the charge touches, and writes the flags that changed. A `per_subject` charge always touches the `(user, resource)` flag, even when the policy's subject is a group, organization, or tenant
 
 Steps 2–4 are idempotent on the CloudEvent `id`, so a retried delivery cannot charge twice.
 
-Flags and ledger come out of the same accounting pass, so they cannot disagree. The Metering Service writes to Redis only when a balance or a flag changes (accounting, renewal, reconciliation).
+Flags and ledger come out of the same accounting pass, so they cannot disagree. The Metering Service writes to Redis only when a consumed counter or a flag changes (accounting, reconciliation).
 
-**Flag write ordering.** If two accounting passes for the same identity finish out of order (whether within a single pod or across multiple pods), an older result could overwrite a newer one — for example, an older `allow` replacing a newer `deny`. This is acceptable because the balance counter is always correct (`DECRBY` in Redis is atomic), and the next event accounted for that budget will re-derive the flag from the current balance and correct it. The window where a flag is temporarily wrong is bounded by the same pipeline latency the overshoot model already accepts (see [Overshoot](#overshoot)) and is self-correcting — no external ordering, Lua scripts, or distributed locks are required.
+**Flag write ordering.** If two accounting passes for the same identity finish out of order (whether within a single pod or across multiple pods), an older result could overwrite a newer one — for example, an older `allow` replacing a newer `deny`. This is acceptable because the consumed counter is always correct (`INCRBY` in Redis is atomic), and the next event accounted for that counter will re-derive the flag from the current consumption and correct it. The window where a flag is temporarily wrong is bounded by the same pipeline latency the overshoot model already accepts (see [Overshoot](#overshoot)) and is self-correcting — no external ordering, Lua scripts, or distributed locks are required.
 
 #### Why No Reservation System
 
@@ -578,14 +605,21 @@ When the flag is `over`, Praxis sets `x-praxis-over-budget` on the upstream requ
 
 #### Overage Tracking and Period Carry-Forward
 
-When accounting drives a balance negative, the Metering Service keeps ingesting normally. The next recompute turns the affected (identity, resource) flag to `deny` (hard enforcement) or `over` (soft enforcement), so subsequent admissions respond accordingly. The Metering Service tracks the cumulative overage for each budget from the usage ledger.
+When accounting drives a counter past its limit, the Metering Service keeps ingesting normally. The next recompute turns the affected (identity, resource) flag to `deny` (hard enforcement) or `over` (soft enforcement), so subsequent admissions respond accordingly. The Metering Service tracks the cumulative overage for each counter from the usage ledger.
 
-At period renewal, the Metering Service resets the balance to the budget limit. If the BudgetPolicy has `deduct_overage` enabled, the Metering Service subtracts the previous period's overage from the new balance:
+Counters are period-scoped: a new period is a new key with no value, so it starts at zero consumed. Renewal therefore writes no counter. Effective capacity is computed per counter when its state is read:
 
 ```
-new_balance = limit - previous_period_overage   (if deduct_overage is true)
-new_balance = limit                              (if deduct_overage is false or absent)
+effective_limit = limit + carry - previous_period_overage   (deduct_overage is true)
+effective_limit = limit + carry                              (deduct_overage is false or absent)
+carry = min(max(0, previous_effective_limit - previous_consumed), max_carry)   (rollover)
+carry = 0                                                                       (drain)
+previous_period_overage = max(0, previous_consumed - previous_effective_limit)
 ```
+
+For a `shared` policy these values are per budget. For a `per_subject` policy they are per `(budget, user)`: each user has their own carry, their own overage, and their own effective limit. No member enumeration is required — the effective limit for a user is derived the first time that user's counter is touched in a period, from the previous period's ledger rows for that counter.
+
+Because renewal writes no counter, an admission flag cannot wait for a renewal pass to be cleared. Flags carry a TTL equal to the earliest next period boundary among the budgets that charge them, plus the grace window. When the key expires it reads as absent, which the crate treats as `allow`; the first accounted request after the reset rewrites the flag from the current counters. This costs at most one admitted request per flag per period — the same overshoot model already accepted for exhaustion — and prevents a stale `deny` from surviving a period reset with no forwarded request able to clear it.
 
 This ensures that overspend in one period is not silently forgiven — it reduces the next period's capacity. The `deduct_overage` field is optional on BudgetPolicy and defaults to false (overage is not carried forward).
 
@@ -594,24 +628,24 @@ This ensures that overspend in one period is not silently forgiven — it reduce
 | Scenario | Behavior |
 |---|---|
 | Redis unavailable at admission | Praxis cannot read flags and applies the configured fail-open or fail-closed behavior. Accounting is unaffected; flags are recomputed and republished on recovery |
-| Metering Service unavailable when a CloudEvent arrives | The collector retries delivery. Usage, balances, and flags are delayed together rather than split across two writers, so no state is correct while its counterpart is stale |
+| Metering Service unavailable when a CloudEvent arrives | The collector retries delivery. Usage, counters, and flags are delayed together rather than split across two writers, so no state is correct while its counterpart is stale |
 | Requests admitted between exhaustion and accounting | This is the accepted overshoot window. It is bounded by usage-event pipeline latency and recorded as overage in the ledger |
-| CloudEvent lost entirely | The balance, the flag, and the ledger all under-count the same request, so they stay mutually consistent. Reconciliation from the event pipeline's audit copy (Loki) can recover it |
+| CloudEvent lost entirely | The counter, the flag, and the ledger all under-count the same request, so they stay mutually consistent. Reconciliation from the event pipeline's audit copy (Loki) can recover it |
 
 #### Event Deduplication
 
 The OTEL Collector may retry delivery of a CloudEvent if it does not receive a timely acknowledgement from the Metering Service (e.g., network timeout, pod restart). Without deduplication, a retried event would be charged twice and counted twice in reports and overage.
 
-The Metering Service uses the CloudEvent `id` field as an idempotency key. The ledger is normalized into two tables: `usage` holds the event-level facts, 1:1 with the CloudEvent, with a unique constraint on `(tenant_id, event_id)`; `usage_charges` holds one row per budget charged, with a unique constraint on `(usage_id, budget_ref)`. On receipt:
+The Metering Service uses the CloudEvent `id` field as an idempotency key. The ledger is normalized into two tables: `usage` holds the event-level facts, 1:1 with the CloudEvent, with a unique constraint on `(tenant_id, event_id)`; `usage_charges` holds one row per budget charged, with a unique constraint on `(usage_id, budget_ref, subject)`. On receipt:
 
 1. Insert the `usage` row for the event with `ON CONFLICT DO NOTHING`; if it already exists (redelivery), fetch its `id` so each charge can be deduplicated individually
-2. For each matched budget, insert its `usage_charges` row with `ON CONFLICT DO NOTHING`, immediately before that budget's balance decrement
-3. If zero rows were inserted — this budget was already charged for the event. Skip the ledger row and the balance decrement. The charge's admission keys still join the flag fold when the budget was decremented in this same pass (an overlapping policy sharing the budget), so every identity object touched keeps its flag current. A redelivery — nothing decremented in this pass — writes no flags, and the first delivery's writes stand
+2. For each matched budget, insert its `usage_charges` row with `ON CONFLICT DO NOTHING`, immediately before that budget's counter increment
+3. If zero rows were inserted — this budget was already charged for the event. Skip the ledger row and the counter increment. The charge's admission keys still join the flag fold when the counter was incremented in this same pass (an overlapping policy sharing the counter), so every identity object touched keeps its flag current. A redelivery — nothing incremented in this pass — writes no flags, and the first delivery's writes stand
 4. If one row was inserted — the charge is persisted and its accounting is applied exactly once
 
 The per-charge marker is what makes redelivery safe at fine grain: an event that was partially settled (the process died mid-accounting) completes its remaining budgets on retry without double-charging the settled ones.
 
-Deduplication protects the balances and flags as well as the ledger, because all three are updated in the same pass.
+Deduplication protects the counters and flags as well as the ledger, because all three are updated in the same pass.
 
 ### Storage Architecture: Redis + Postgres
 
@@ -620,14 +654,14 @@ Redis and Postgres serve different roles in the budget system:
 | Layer | Store | Purpose |
 |---|---|---|
 | Admission (Praxis, read-only) | Redis | Precomputed admission flags, keyed by identity object |
-| Accounting state | Redis | Balance counters, from which the Metering Service derives the flags |
+| Accounting state | Redis | Consumed counters, from which the Metering Service derives the flags |
 | Durable (default backend) | Postgres | Definitions, rate history, usage ledger, reconciliation |
 
 Redis holds only what the admission path needs, in a form that requires no budget logic to interpret. Configuration objects (policies, rates, budget definitions) are never stored there; they live in the durable backend behind the Metering Service.
 
 Postgres is the default durable backend because it is already supported and operated in RHOAI. For the usage ledger workload (append-only writes, time-range aggregation queries), Postgres is adequate at single-cluster scale — LLM inference throughput bounds the event rate to a level well within Postgres capabilities.
 
-**The ledger is not partitioned today.** The idempotency keys — `UNIQUE (tenant_id, event_id)` on `usage`, `UNIQUE (usage_id, budget_ref)` on `usage_charges` — are the dedup contract (see [Event Deduplication](#event-deduplication)), and PostgreSQL cannot enforce a unique constraint on a time-range-partitioned table unless the partition key is part of the constraint: each partition's index only sees its own rows, so the same key landing in two time slices would go unnoticed. The unpartitioned single table with global unique constraints is the simpler design and is adequate at current scale.
+**The ledger is not partitioned today.** The idempotency keys — `UNIQUE (tenant_id, event_id)` on `usage`, `UNIQUE (usage_id, budget_ref, subject)` on `usage_charges` — are the dedup contract (see [Event Deduplication](#event-deduplication)), and PostgreSQL cannot enforce a unique constraint on a time-range-partitioned table unless the partition key is part of the constraint: each partition's index only sees its own rows, so the same key landing in two time slices would go unnoticed. The unpartitioned single table with global unique constraints is the simpler design and is adequate at current scale.
 
 **If partitioning is ever needed**, the dedup obligation moves to a separate marker table so the ledger can be time-range partitioned without unique constraints:
 
@@ -636,7 +670,7 @@ Postgres is the default durable backend because it is already supported and oper
 
 The marker table is write-only: nothing ever selects from it — its `ON CONFLICT` outcome is the only signal. Its cost is retention: it grows at event rate and cannot be time-pruned by `DROP PARTITION`, so old markers are removed by batch deletes once the collector's redelivery window has passed.
 
-However, if usage volume or analytical query complexity outgrows Postgres, a columnar store such as ClickHouse would be a natural successor for the usage ledger — it offers superior compression, faster aggregation over high-cardinality dimensions, and built-in time-series partitioning. The Metering Service implementation must abstract the storage layer behind an interface so that the durable backend can be replaced without affecting the rest of the system (admission flags, Redis balances, API contracts).
+However, if usage volume or analytical query complexity outgrows Postgres, a columnar store such as ClickHouse would be a natural successor for the usage ledger — it offers superior compression, faster aggregation over high-cardinality dimensions, and built-in time-series partitioning. The Metering Service implementation must abstract the storage layer behind an interface so that the durable backend can be replaced without affecting the rest of the system (admission flags, Redis counters, API contracts).
 
 When the Metering Service integrates with an external platform such as M360 or OpenMeter (see [Bring Your Own Metering](#bring-your-own-metering)), the external system is the durable store — the Metering Service persists nothing locally in that mode. Praxis is unaffected: it reads the same flags from Redis no matter which provider produced them.
 
@@ -645,9 +679,9 @@ Consumption data reaches the Metering Service via the OTEL pipeline. See the [St
 Redis operations:
 
 - **Admit (Praxis, per request):** the admission crate reads the state for the request's identities. Read-only; Praxis has no write permission.
-- **Account (Metering Service, per event):** `DECRBY {tenant}:balance:{budget_id} <actual_bu_cost>` followed by `SET` on the flags that changed. The balance may go negative (overage).
-- **Renew (Metering Service, per period):** `SET {tenant}:balance:{budget_id} <new_balance>` — set balance to `limit`, or to `limit - previous_overage` when `deduct_overage` is enabled on the policy.
-- **Reconcile (Metering Service, on demand):** recompute balances from the ledger and republish the affected flags. Safe to run at any time because the Metering Service is the only writer of balances and flags.
+- **Account (Metering Service, per event):** `INCRBY {tenant}:consumed:{budget_id}:{period}[:{subject}] <actual_bu_cost>` followed by `SET` on the flags that changed. The counter is created lazily at zero, so no initialization write is needed.
+- **Rollover (Metering Service, per period):** no write. The period is part of the key, so the next period starts at zero consumed. Effective capacity (`limit`, rollover carry, and `deduct_overage`) is derived when a counter is first touched in the period.
+- **Reconcile (Metering Service, on demand):** recompute consumed counters from the ledger and republish the affected flags. Safe to run at any time because the Metering Service is the only writer of counters and flags.
 
 
 ### Pacing
@@ -673,7 +707,10 @@ Pacing is out of scope for the initial implementation, but the architecture supp
 
 | Rule | Description |
 |---|---|
-| No conflicting rate for the same budget | A subject must not appear in multiple policies that reference the same `budget_ref` with different `rate_ref` values. Since multiple policies for the same budget share a single balance counter, the system cannot determine which rate to use for cost computation. This is validated across all policies for the cases provable at write time: literally shared subject entries, and tenant-level subjects (which match every identity in the tenant and therefore overlap every other policy in it). Cross-level overlaps (a user and a group they belong to) depend on request-time membership and cannot be validated here; ingest detects them and warns when the computed costs differ |
+| No conflicting rate for the same budget | A subject must not appear in multiple policies that reference the same `budget_ref` with different `rate_ref` values. Since multiple policies for the same budget share a single counter per allocation mode, the system cannot determine which rate to use for cost computation. This is validated across all policies for the cases provable at write time: literally shared subject entries, and tenant-level subjects (which match every identity in the tenant and therefore overlap every other policy in it). Cross-level overlaps (a user and a group they belong to) depend on request-time membership and cannot be validated here; ingest detects them and warns when the computed costs differ |
+| `allocation` consistent for a budget | A `budget_ref` must not be referenced by both `shared` and `per_subject` policies. The counter identity differs between modes, so one budget cannot safely back both |
+| `per_subject` resolves an end user | A `per_subject` policy must have a non-empty `identity.user` on every event it charges. Group, organization, and tenant subjects are eligibility predicates, not counter owners. User presence and membership are request-time facts and cannot be validated at policy creation time |
+| Per-subject capacity is not aggregated | Total committed capacity for a `per_subject` policy is `limit × distinct users`, which is not known at creation time. The service validates the limit, not the product |
 | `budget_ref` must resolve | Must reference an existing Budget |
 | `rate_ref` must resolve | Must reference an existing Rate |
 | Overage `rate_ref` must resolve | If present, must reference an existing Rate |
@@ -686,6 +723,7 @@ These rules are evaluated by the Metering Service when it resolves the budgets c
 |---|---|
 | All applicable budgets charge | Every policy whose subject matches the event's identity — at user, group, organization, or tenant level — contributes a charge. There is no precedence between levels: the request draws from all applicable budgets, and admission is the most restrictive outcome across them. Two policies that share a budget collapse to a single charge (the oldest policy prices it); differing computed costs for the same budget trigger an ingest warning |
 | Ambiguous group/organization membership | A user in multiple groups or organizations that have policies is charged by all of them, and admission is the most restrictive outcome. Overlapping coverage is normal under charge-all semantics, not an ambiguity to resolve. Group and organization membership is only known at request time (i.e. via SelfTokenReview or from the OIDC token claims) and cannot be validated at policy creation time |
+| `per_subject` without a user identity | If the event carries no `identity.user`, a `per_subject` policy is not charged and an ingest error is recorded. There is no fallback to a shared counter |
 
 
 ### API: REST
@@ -1068,7 +1106,7 @@ The data-plane contract is a single read operation, provided by a crate the Mete
 
 #### State the crate models
 
-The crate reads one admission flag per (identity object, resource) pair, aggregated across the budgets whose policies list that identity object as a subject:
+The crate reads one admission flag per (identity object, resource) pair, aggregated across the budgets that charge that identity object:
 
 | Object | Value | Written by | Read by |
 |---|---|---|---|
@@ -1079,11 +1117,11 @@ The crate reads one admission flag per (identity object, resource) pair, aggrega
 
 Three rules make this safe to read without any budget knowledge:
 
-- **One flag per (identity object, resource).** Each flag aggregates the budgets whose policies list that identity object as a subject, using the most restrictive outcome. If a user has a BU budget and a token budget that both cover the same resource, both fold into the single user flag. Praxis never learns how many budgets exist.
+- **One flag per (identity object, resource).** Each flag aggregates the budgets that charge that identity object, using the most restrictive outcome. If a user has a BU budget and a token budget that both cover the same resource, both fold into the single user flag. Praxis never learns how many budgets exist.
 - **Most-restrictive at read time.** The crate reads every identity dimension's flag — user, each group, organization, tenant — in one bulk read and folds them: `deny` beats `over` beats `allow`. Every level's flag describes a budget the request charges, so no level can be ignored.
 - **Derived, never patched.** The Metering Service recomputes a flag from the ledger and configuration on every accounting pass and overwrites it in place. A stale `deny` cannot outlive the debt that produced it, because the next pass rewrites it.
 
-The balance counters the Metering Service derives flags from are internal to it and are not part of this contract; see [Storage Schema](#storage-schema).
+The consumed counters the Metering Service derives flags from are internal to it and are not part of this contract; see [Storage Schema](#storage-schema).
 
 #### Reading the state
 
@@ -1109,22 +1147,24 @@ A user may belong to multiple groups, so several group flags can be present; the
 
 #### Why most-restrictive across all identity levels
 
-Accounting charges every policy that matches the identity: a request from alice draws from her user-level budgets, her groups' budgets, her organization's budget, and the tenant budget simultaneously. Because the request charges all of them, the admission decision must consider all of them — a healthy user-level budget does not exempt a request from an exhausted group or tenant budget it also charges. Reading one flag per level and folding most restrictively is the exact mirror of how the event was charged, and it reuses the single `deny > over > allow` rule that governs every other fold in the system: the per-level aggregation at write time, the charge fold at ingest, and the renewal recompute.
+Accounting charges every policy that matches the identity: a request from alice draws from her user-level budgets, her groups' budgets, her organization's budget, and the tenant budget simultaneously. Because the request charges all of them, the admission decision must consider all of them — a healthy user-level budget does not exempt a request from an exhausted group or tenant budget it also charges. Reading one flag per level and folding most restrictively is the exact mirror of how the event was charged, and it reuses the single `deny > over > allow` rule that governs every other fold in the system: the per-level aggregation at write time, the charge fold at ingest, and the period rollover.
 
 #### Why group, organization, and tenant flags exist
 
-Policies can attach budgets at any identity level, and every level's budget charges the requests that match it — so every level needs its own flag. The group flag is not a substitute for the user flag; it is the state of the group's own budgets.
+Policies can attach shared budgets at any identity level, and every level's budget charges the requests that match it — so every level needs its own flag. The group flag is not a substitute for the user flag; it is the state of the group's own shared budgets.
+
+A `per_subject` policy breaks the usual level-to-flag mapping: even when its subject is a group, organization, or tenant, it contributes only to the `(user, resource)` flag of each user it charges. No subject-level flag is written for it, because there is no shared counter at that level. A group can therefore have both a shared group flag (from its `shared` policies) and per-user flags (from its `per_subject` policies); the most-restrictive fold combines them.
 
 These flags also govern users with no user-level flag. The Metering Service discovers users from usage events; it does not maintain a user directory. A user whose first request has not yet been accounted has no user-level flag, but their requests still charge group, organization, and tenant budgets — and the flag at that level governs them once it exists. The flag for an (identity object, resource) pair is written by the first accounted event that matches it: a request from a member of a never-seen group is admitted (the flag is absent), and the accounting pass for that very event writes the group flag, so every subsequent request from any member of the group is governed. The exposure is that group's requests within one usage-event pipeline window — the same overshoot model as exhaustion detection (see [Overshoot](#overshoot)). A tenant-wide budget that is exhausted (`deny`) therefore denies a brand-new user requesting a resource the tenant has already used: the events that drained the budget wrote the tenant flag, and every request in the tenant reads it.
 
 | Level | Purpose |
 |---|---|
-| `user` | State of the budgets attached to this user by user-level policies — written by the first accounted event matching such a policy; a user with no user-level policy never has a user flag and is governed through their other levels |
-| `group` | State of the budgets attached to this group by group-level policies — governs every member, including users with no user flag |
-| `organization` | State of the organization's budgets — governs every member |
-| `tenant` | Covers every user in the tenant, including those never seen before |
+| `user` | State of the budgets that charge this user: user-level policies and per-subject policies, regardless of the policy's subject level — written by the first accounted event matching such a policy; a user with no such policy never has a user flag and is governed through their other levels |
+| `group` | State of the shared budgets attached to this group by group-level policies — governs every member, including users with no user flag. Per-subject policies on the group do not write this flag |
+| `organization` | State of the organization's shared budgets — governs every member. Per-subject policies on the organization do not write this flag |
+| `tenant` | State of the tenant's shared budgets — covers every user in the tenant, including those never seen before. Per-subject policies on the tenant do not write this flag |
 
-This keeps the flag set sparse — the Metering Service only writes flags at the levels where policies exist — while every request is governed by every budget it charges, from the first accounted event for its (identity object, resource) pairs onward.
+This keeps the flag set sparse — the Metering Service only writes flags for counters that have been charged — while every request is governed by every budget it charges, from the first accounted event for its (identity object, resource) pairs onward.
 
 #### Why not per-budget flags
 
@@ -1265,7 +1305,7 @@ All tables include a `tenant_id` column for multi-tenancy. Dynamic fields (resou
 | `id` | uuid | Primary key |
 | `tenant_id` | text | Tenant scope |
 | `name` | text | Unique budget name (within tenant) |
-| `limit` | bigint | BU capacity per period |
+| `limit` | bigint | BU capacity per period. Per resolved user when the referencing policy uses `allocation: per_subject` |
 | `period_start` | timestamptz | UTC anchor for period calculation |
 | `period_duration` | text | ISO 8601 duration (e.g., `P1M`, `P7D`) |
 | `renewal_type` | text | `drain` or `rollover` |
@@ -1283,8 +1323,9 @@ All tables include a `tenant_id` column for multi-tenancy. Dynamic fields (resou
 | `budget_ref` | text | References a budget by name |
 | `rate_ref` | text | References a rate by name |
 | `subjects` | jsonb | Array of subjects, each with `kind` and `name`. Group subjects may use an org-qualified name (`org/group`) to restrict matching to one organization (e.g., `[{"kind": "user", "name": "alice"}, {"kind": "group", "name": "research/data-scientists"}]`) |
+| `allocation` | text | `shared` (default) or `per_subject`. Under `per_subject`, each resolved end user gets an independent counter of size `limit`; the subjects list is an eligibility predicate |
 | `overage` | jsonb | Overage configuration — `soft` with optional rate_ref (null for hard enforcement) |
-| `deduct_overage` | boolean | Whether to deduct previous period overage from next period balance. Default false |
+| `deduct_overage` | boolean | Whether to reduce the next period's effective limit by the previous period's overage. Default false |
 | `created_by` / `updated_by` | text | The authenticated caller behind each mutation |
 | `created_at` | timestamptz | Creation timestamp |
 | `updated_at` | timestamptz | Last update timestamp |
@@ -1310,16 +1351,17 @@ When user identity collection is enabled, the usage table supports per-user usag
 
 ##### `usage_charges`
 
-The per-charge facts of the ledger: one row per budget charged per event. A single inference request charged to multiple budgets (e.g., a BU budget and a token budget) produces one `usage` row and two `usage_charges` rows with different `budget_ref` and `bu_cost` values. The unique constraint on `(usage_id, budget_ref)` is the per-charge idempotency marker: it is inserted immediately before the budget's balance decrement, so a redelivered event never charges the same budget twice, and a partially settled event completes its remaining budgets on retry.
+The per-charge facts of the ledger: one row per budget charged per event. A single inference request charged to multiple budgets (e.g., a BU budget and a token budget) produces one `usage` row and two `usage_charges` rows with different `budget_ref` and `bu_cost` values. A `per_subject` budget also records the opaque subject key whose counter was charged, so counters and overage can be reconstructed per user without adding plaintext user identity to the durable store. The unique constraint on `(usage_id, budget_ref, subject)` is the per-charge idempotency marker: it is inserted immediately before the budget's counter increment, so a redelivered event never charges the same counter twice, and a partially settled event completes its remaining budgets on retry.
 
 | Column | Type | Description |
 |---|---|---|
 | `id` | bigserial | Primary key |
 | `usage_id` | bigint | References `usage(id)` with `ON DELETE CASCADE` — the event the charge belongs to |
 | `budget_ref` | text | Which budget was charged |
+| `subject` | text | Opaque end-user subject key used by the consumed counter (a deterministic hash of the user identity). Empty string for a `shared` budget |
 | `bu_cost` | bigint | Computed BU cost charged to this budget |
 
-Usage queries aggregate over events: requests count `usage` rows (not charge rows), usage maps are summed once per event, and `bu_cost` is additive across an event's charges. Per-budget views (overage tracking, renewal, per-budget reporting) aggregate `usage_charges` directly.
+Usage queries aggregate over events: requests count `usage` rows (not charge rows), usage maps are summed once per event, and `bu_cost` is additive across an event's charges. Per-budget views (overage tracking, rollover, per-budget reporting) aggregate `usage_charges` directly; per-subject views filter on `subject`.
 
 > **Note:** The usage query API supports multiple granularities (hour, day, week, month). Initially, all queries are served directly from the usage ledger (`usage` joined with `usage_charges`) using `date_trunc` and appropriate indexes. Pre-aggregated rollup tables (e.g., hourly or daily) can be added later if query performance requires it. This is an implementation and optimization detail that does not affect the API contract.
 
@@ -1332,13 +1374,16 @@ The layout below is owned by the admission crate. It is documented here for oper
 
 | Key pattern | Type | Description |
 |---|---|---|
-| `ai-metering:{tenant}:admit:{kind}:{name}:{resource_hash}` | string | Admission state (`allow` / `over` / `deny`) for one (identity, resource) pair, aggregated across every budget that applies to it. Read by Praxis through the crate; written only by the Metering Service |
-| `ai-metering:{tenant}:balance:{budget_id}` | integer | Current BU balance for a budget. Decremented by the Metering Service during accounting and reset on period renewal. Not read by Praxis |
+| `ai-metering:{tenant}:admit:{kind}:{name}:{resource_hash}` | string | Admission state (`allow` / `over` / `deny`) for one (identity, resource) pair, aggregated across every budget that applies to it. Read by Praxis through the crate; written only by the Metering Service. Expires at the earliest next period boundary among the budgets that charge it, plus the grace window |
+| `ai-metering:{tenant}:consumed:{budget_id}:{period}` | integer | BU consumed in one period by a `shared` budget. Created lazily by `INCRBY`; expires after the period end plus the late-event grace window |
+| `ai-metering:{tenant}:consumed:{budget_id}:{period}:{user}` | integer | BU consumed in one period by one end user under a `per_subject` policy. One key per `(budget, period, user)` that has been charged; same lazy creation and expiry as the shared counter |
 | `ai-metering:{tenant}:resource:{resource_hash}` | string | Reverse mapping from resource hash to its canonical JSON (e.g., `{"model":"claude-opus","provider":"anthropic"}`). Written by the Metering Service for operator debugging. Not read by Praxis |
+
+`{period}` is an integer period index computed from the budget's `period.start` and `period.duration`, using `event.time` rather than ingest time so a late event charges the period it belongs to. `{user}` is the escaped end-user identity; escaping keeps a name containing the separator from addressing another user's counter. A late event charged to a closed period does not change the current period's counter; it is included when the current effective limit is derived under `deduct_overage`.
 
 The `{resource_hash}` is a deterministic hash of the resource identity — the set of key-value pairs (model, provider, and any future dimensions) that identify the resource being requested. The crate defines the canonical form: resource keys are sorted lexicographically, serialized to a stable byte sequence, and hashed (e.g., SHA-256 truncated to 64 bits / 16 hex characters). Both the Rust crate (read side) and the Go Metering Service (write side) must produce the same hash from the same inputs.
 
-The critical path is `ai-metering:*:admit:*`: Praxis reads it on every request and touches nothing else in Redis. Balances and resource reverse mappings are internal to the Metering Service — balances exist so flags can be recomputed cheaply from a counter rather than by re-aggregating the ledger on every event, and the reverse mapping exists so operators can inspect which resource a hash refers to.
+The critical path is `ai-metering:*:admit:*`: Praxis reads it on every request and touches nothing else in Redis. Consumed counters and resource reverse mappings are internal to the Metering Service — counters exist so flags can be recomputed cheaply rather than by re-aggregating the ledger on every event, and the reverse mapping exists so operators can inspect which resource a hash refers to.
 
 #### Example: Redis state for a multi-model, multi-user scenario
 
@@ -1347,9 +1392,9 @@ The critical path is `ai-metering:*:admit:*`: Praxis reads it on every request a
 - Tenant: `acme-corp`
 - Two models: `claude-sonnet-5-5` (provider: `anthropic`) and `granite-3.3-8b` (provider: `ibm`)
 - User `alice` is in group `data-science`, org `research`, tenant `acme-corp`
-- BudgetPolicy P1: `alice` → `budget-premium` (rate covering `claude-sonnet-5-5`) — budget exhausted
-- BudgetPolicy P2: `alice` → `budget-open` (rate covering `granite-3.3-8b`) — budget has capacity
-- BudgetPolicy P3: tenant `acme-corp` → `budget-tenant-wide` (rate covering all models) — budget has capacity, soft overage
+- BudgetPolicy P1: `alice` → `budget-premium` (rate covering `claude-sonnet-5-5`; limit 50,000, consumed 53,200) — budget exhausted
+- BudgetPolicy P2: `alice` → `budget-open` (rate covering `granite-3.3-8b`; limit 50,000, consumed 3,000) — budget has capacity
+- BudgetPolicy P3: tenant `acme-corp` → `budget-tenant-wide` (rate covering all models; limit 100,000, consumed 101,500) — budget has capacity, soft overage
 
 **Resource hashes** (SHA-256 truncated to 16 hex chars):
 
@@ -1372,12 +1417,15 @@ ai-metering:acme-corp:admit:tenant:acme-corp:e4a1b7c3d9f20816        → "over" 
 ai-metering:acme-corp:admit:tenant:acme-corp:7f2d08e5a3c914b6        → "over"    # tenant soft overage for granite-3.3-8b
 ```
 
-**Balances** (`ai-metering:*:balance:*` — internal to Metering Service):
+**Consumed counters** (`ai-metering:*:consumed:*` — internal to Metering Service, period index `24` is the current monthly period):
 
 ```
-ai-metering:acme-corp:balance:budget-premium              → -3200     # exhausted, 3200 BU over
-ai-metering:acme-corp:balance:budget-open                 → 47000    # 47k BU remaining
-ai-metering:acme-corp:balance:budget-tenant-wide          → -1500    # exhausted, 1500 BU over (soft)
+ai-metering:acme-corp:consumed:budget-premium:24          → 53200    # limit 50000, 3200 BU over
+ai-metering:acme-corp:consumed:budget-open:24             → 3000     # limit 50000, 47000 BU remaining
+ai-metering:acme-corp:consumed:budget-tenant-wide:24      → 101500   # limit 100000, 1500 BU over (soft)
+
+# A per_subject policy adds one key per charged user, for example:
+ai-metering:acme-corp:consumed:budget-accounting:24:alice → 310      # alice's own 300 BU limit, 10 over
 ```
 
 **Resource reverse mappings** (`ai-metering:*:resource:*` — operator debugging):
@@ -1437,7 +1485,7 @@ The admission contract is identical in both modes: Praxis reads flags, the Meter
 | Budgets and limits | defined in the Metering Service API | defined in the external platform; the Metering Service holds no budget definitions |
 | Rating | Metering Service applies its rate tables | external platform rates |
 | Ledger | Postgres | external platform only — the Metering Service persists nothing locally |
-| Flag computation | derived from the local ledger and balances | derived solely from the platform's overage and budget-state signals |
+| Flag computation | derived from the local ledger and counters | derived solely from the platform's overage and budget-state signals |
 | Overage notification | not applicable (Metering Service computes overage locally) | required — external platform must expose an API for overage state |
 | Admission flags in Redis | yes | yes |
 
@@ -1455,7 +1503,7 @@ An `embedded` budget only knows about inference spend, because inference usage e
 
 #### Pass-through accounting (federated mode)
 
-In `federated` mode the Metering Service keeps no local state: no rate tables, no budget definitions, no balance counters, and no usage ledger — Postgres is not used. All configuration and all accounting remain in the external platform. The Metering Service reduces to an adapter with three responsibilities:
+In `federated` mode the Metering Service keeps no local state: no rate tables, no budget definitions, no consumed counters, and no usage ledger — Postgres is not used. All configuration and all accounting remain in the external platform. The Metering Service reduces to an adapter with three responsibilities:
 
 | Responsibility | Description |
 |---|---|
@@ -1681,7 +1729,7 @@ The RHOAI UI can query the Metering Service metering APIs to display:
 |---|---|---|
 | 1 | **Fail-open or fail-closed default?** | When Praxis cannot read the flags (Redis unreachable or slow), should it admit the request or reject it? Praxis cannot distinguish "no budget configured" from "flags unavailable", so this is a genuine policy choice: fail-open risks unbounded spend during an outage, fail-closed turns a metering outage into an inference outage. Treating the metering plane as cost control rather than a security boundary argues for fail-open plus alerting |
 | 2 | **Accepted overshoot per budget** | Accounting is asynchronous, so requests admitted between exhaustion and the flag write are charged but not prevented. How much overshoot is acceptable, and how should it be surfaced — alert threshold, a budget-level tolerance, or only the `x-praxis-over-budget` signal? |
-| 3 | **Redis persistence strategy** | Flags are derived and recoverable by recompute, but balances are not: rebuilding them requires replaying the ledger. Should balance counters survive a Redis restart via AOF, or is recompute-from-Postgres acceptable? |
+| 3 | **Redis persistence strategy** | Flags are derived and recoverable by recompute, but consumed counters are not: rebuilding them requires replaying the ledger. Should counters survive a Redis restart via AOF, or is recompute-from-Postgres acceptable? |
 | 4 | **Flag staleness budget** | If the Metering Service stalls or loses Redis, flags freeze at their last values and admission keeps serving them. How long is stale-but-serving acceptable, and should Praxis treat an unexpectedly old flag as unknown rather than authoritative? |
 | 5 | **BudgetPolicy ↔ MaaSSubscription relationship** | Should a BudgetPolicy reference a MaaSSubscription? Currently, policies bind a subject to a budget and rate, but there is no explicit link to the subscription that governs the subject's access. A reference could enable subscription-scoped budget enforcement and usage visibility per subscription, but it introduces a dependency on the control plane's subscription model |
 | 6 | **Redis credential ownership** | **Decided: shared secrets.** The Metering Service uses one shared read/write secret; every proxy uses one shared read-only secret. There are no per-tenant Redis users — tenancy is soft and discrimination happens in the key layout (`ai-metering:{tenant}:…`). **Open: who creates and rotates the two shared secrets** (Metering Service admin API vs install-time provisioning). |
@@ -1708,13 +1756,13 @@ Praxis could call the Metering Service on every request and use its response as 
 
 - **Latency.** Every inference request would depend on a round trip to the service; under load or during degradation, that surfaces as inference latency or failures.
 - **Availability coupling.** A service outage would block all inference, making budget enforcement a single point of failure for the gateway.
-- **Contention.** With multiple Praxis replicas calling independently, the service becomes a hotspot for balance operations.
+- **Contention.** With multiple Praxis replicas calling independently, the service becomes a hotspot for counter operations.
 
 Reading a precomputed flag from Redis keeps the admission path to a single read, leaves rating private to the Metering Service, and keeps the service off the request path.
 
 ### Redis-only or Postgres-only storage
 
-- **Redis-only:** Provides the required latency but lacks durability guarantees. A Redis restart or eviction loses balance state and usage history. Rebuilding from scratch is not feasible without an authoritative ledger.
+- **Redis-only:** Provides the required latency but lacks durability guarantees. A Redis restart or eviction loses counter state and usage history. Rebuilding from scratch is not feasible without an authoritative ledger.
 - **Postgres-only:** Provides durability but puts a database round trip in every admission decision, and aggregation over the ledger under inference load would bottleneck on row-level locks.
 
 The hybrid approach uses each store for what it does best: Redis for the admission read and the derived counters, Postgres for the ledger, definitions, and reconciliation.
@@ -1727,7 +1775,7 @@ The hybrid approach uses each store for what it does best: Redis for the admissi
 All communication between components happens exclusively within the Kubernetes cluster network over TLS:
 
 - **Praxis → Redis** (read admission flags) — in-cluster only, shared read-only secret
-- **Metering Service → Redis** (balance and flag writes) — in-cluster only
+- **Metering Service → Redis** (counter and flag writes) — in-cluster only
 - **OTEL Collector → Metering Service** (CloudEvent ingestion) — in-cluster only, never exposed publicly
 
 Praxis makes no localhost calls and has no budget component beside it; the only new dependency in its request path is a Redis read.
@@ -1738,7 +1786,7 @@ Calls to the Metering Service authenticate with Kubernetes ServiceAccounts and p
 
 Authorization is enforced via RBAC on the virtual resources defined in [Authentication and Authorization](#authentication-and-authorization): `usage-ingest` (CloudEvent submission, held by the OTEL Collector's ServiceAccount), `rates`, `budgets`, `budget-policy`, and `usage`. The AI Gateway Controller creates the appropriate RoleBindings when it provisions a gateway.
 
-Redis credentials are shared and role-scoped: every gateway mounts the same read-only secret, which can read admission flags but not write them, and only the Metering Service holds the shared read/write secret that writes balances and flags.
+Redis credentials are shared and role-scoped: every gateway mounts the same read-only secret, which can read admission flags but not write them, and only the Metering Service holds the shared read/write secret that writes counters and flags.
 
 ### CloudEvent Tenant Binding
 
@@ -1767,7 +1815,7 @@ Operators should ensure that Redis persistence files (RDB snapshots, AOF logs) a
 
 ### Redis Data Security
 
-Redis holds admission flags and balance counters. Key names embed identity information (user names, group names) as described above. It does not store configuration objects or usage records. Configure TLS for in-transit encryption, shared read-only credentials for gateways, a shared read/write credential held only by the Metering Service, and network policies that admit just those two clients.
+Redis holds admission flags and consumed counters. Key names embed identity information (user names, group names) as described above. It does not store configuration objects or usage records. Configure TLS for in-transit encryption, shared read-only credentials for gateways, a shared read/write credential held only by the Metering Service, and network policies that admit just those two clients.
 
 Hashing identity names in key segments (similar to the resource hash) is an alternative that would remove plaintext identity data from Redis. However, it has drawbacks: opaque keys make operator debugging significantly harder (`SCAN` output becomes unreadable without a reverse lookup), incident response requires an additional mapping step to identify affected users, and both the crate and the Metering Service must agree on the hash function for identity names in addition to the resource hash. The default design uses plaintext identity names for operational clarity and relies on tenant-qualified key names, shared role-scoped secrets, TLS, and network policies for data protection.
 
@@ -1779,10 +1827,11 @@ We recommend that the Metering Service be implemented in Go. Go is the primary l
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| **Redis data loss** — Redis restart or crash loses balance counters and admission flags | Medium | High | The Metering Service republishes the full flag set on reconnect, so admission recovers without waiting for new usage; balances are rebuilt by replaying the ledger. Enforcement is permissive between the loss and the republish, which is why Redis persistence still matters |
-| **Usage event loss** — a CloudEvent never reaches the Metering Service (e.g., OTEL pipeline failure) | Low | Medium | The balance, flag, and ledger under-count together, so they stay consistent with each other; the missing usage can be recovered from the OTEL Log copy in Loki |
+| **Redis data loss** — Redis restart or crash loses consumed counters and admission flags | Medium | High | The Metering Service republishes the full flag set on reconnect, so admission recovers without waiting for new usage; counters are rebuilt by replaying the ledger. Enforcement is permissive between the loss and the republish, which is why Redis persistence still matters |
+| **Usage event loss** — a CloudEvent never reaches the Metering Service (e.g., OTEL pipeline failure) | Low | Medium | The counter, flag, and ledger under-count together, so they stay consistent with each other; the missing usage can be recovered from the OTEL Log copy in Loki |
 | **Flag staleness** — the Metering Service stalls or loses Redis, so admission keeps serving the last flags written | Medium | Medium | Alert on flag recompute age and usage-event lag. Bound the acceptable staleness (see Open Questions) rather than assuming flags are always current |
 | **Accepted overshoot** — requests admitted between a budget's exhaustion and the flag write are charged but not prevented | Medium | Low | Bounded by usage-event pipeline latency and recorded as overage; `deduct_overage` carries the debt into the next period. Tune the pipeline and alert on overshoot above the accepted threshold |
+| **Per-subject cardinality** — one counter and one user flag per distinct charged user | Medium | Medium | Counters are created lazily and expire with the period plus grace; flags expire at their next period boundary. Total committed capacity (`limit × users`) is not known or capped at policy creation; alert on distinct charging users per policy if capacity matters |
 | **Metering Service as a single writer** — an outage freezes flags for every tenant | Medium | Low | Admission continues from the last-known flags; usage buffers in the collector and is priced on recovery. The blast radius is stale enforcement, not lost traffic |
 | **Crate release coupling** — Praxis cannot adopt a storage-layout change, or pick up a fix in the read path, without a new release of the crate it links | Low | Medium | Semver with a compatibility window; the crate is tested against Redis and Valkey in its own CI before Praxis bumps it, and its read API is small enough to stay stable |
 
