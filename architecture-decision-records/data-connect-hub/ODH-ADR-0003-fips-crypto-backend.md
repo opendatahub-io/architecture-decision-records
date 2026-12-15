@@ -31,7 +31,7 @@ A second constraint shapes which module is usable: all FIPS 140-2 certificates m
 
 ## Goals
 
-* Cryptographic operations in `rest-service` and `flight-service` are performed by a FIPS 140-3 validated module.
+* Cryptographic operations in `rest-service` and `flight-service` are performed by a FIPS 140-3 validated module, and no statically linked cryptographic implementation remains in the shipped binaries. Routing our own code to OpenSSL is not sufficient on its own: a linked implementation is reachable whether or not it is called, and is treated as non-compliant by image scanning regardless.
 * The validated module is Red Hat's, obtained from the base image — no third-party certificate is asserted by Data Connect Hub.
 * No bespoke TLS transport. The existing rustls/tonic/arrow-flight stack is retained.
 * The property is **provable** at runtime and in CI, not assumed. A build that cannot reach the validated module must be detectable before release.
@@ -134,6 +134,7 @@ Two controls address this:
 
 * Which runtime base image carries a certified module? The current base ships an uncertified provider build (see *Unresolved* above), and the PQC and FIPS goals appear mutually exclusive while the validated provider remains frozen at OpenSSL 3.0.7.
 * Does `rustls-ossl`'s key exchange group list resolve to an all-FIPS set under RHEL's FIPS provider, or must groups be restricted explicitly before installing the provider? Its X25519 branch reports *availability* in the OpenSSL context as its FIPS answer, which conflates "the provider offers this" with "this is approved."
+* By what route is `md-5` removed from `sqlx-postgres`? It is an unconditional dependency, so the options are an upstream change making it optional, a patched fork bridging until that lands, or both. A git-sourced patch may not survive hermetic builds, which would force a vendored or separately published fork.
 * Can `neo4rs` be redirected to the system TLS implementation, or must the `neo4j` connector be excluded from the shipped image?
 * Does PostgreSQL password authentication remain usable under FIPS, or is client-certificate authentication required?
 
@@ -174,13 +175,13 @@ Move TLS off the `rest-service` → `flight-service` hop entirely, terminating a
 ## Risks
 
 * `rustls-ossl` is at version `0.0.1` with a single published release and a correspondingly small user base, so defects are more likely to surface here first than in a widely deployed crate. Accepted on the basis that its author is a Red Hat engineer who has confirmed it is suitable for production use, that the dependency is pinned to an exact version, and that `rustls-openssl` remains a drop-in fallback at the same interface.
-* This decision does not itself remove statically linked Rust cryptography, which bypasses OpenSSL entirely and is unaffected by FIPS mode. That removal is required and is planned as separate work; it is called out here because adopting the validated module exposes the gap rather than closing it. Known paths:
+* Removing statically linked Rust cryptography is required by the first goal, not deferred by it: such code bypasses OpenSSL entirely, is unaffected by FIPS mode, and fails silently — the algorithm returns a correct result and nothing is logged. Adopting the validated module exposes this rather than closing it, because it becomes the only thing standing between the binaries and the claim. The risk is that one path is not removable by configuration and depends on an upstream change. Known paths:
 
 | Path | Removal |
 | --- | --- |
 | `sha1` ← `actix-http` ← `actix-web` | A feature flag. `sha1` is an optional dependency of `actix-http`, gated behind `ws`, which `actix-web` enables by default. Nothing in the workspace uses WebSockets, so building `actix-web` with `default-features = false` and the default list minus `ws` removes it. |
 | `sha1` ← `reqsign` ← `opendal` | Object-storage request signing, used by the `s3` and `uri` connectors. Removed by excluding those connectors from the shipped image, which this decision already anticipates. |
-| `md-5` ← `sqlx-postgres`, `sha1` ← `sqlx-mysql` | The hard case. These are authentication implementations rather than TLS, so switching sqlx to `tls-native-tls` does not touch them. MD5 authentication is compiled in regardless of whether SCRAM-SHA-256 is used at runtime, and linked-but-unused may still be flagged by manifest-based scanning. `sqlx-mysql`'s presence appears to be incidental — only `postgres` and `sqlite` are declared — and may be removable. |
+| `md-5` ← `sqlx-postgres` | The hard case, and the only one not solvable by configuration. `md-5` is an unconditional dependency of `sqlx-postgres` — not optional, not feature-gated — used for legacy PostgreSQL password authentication. Configuring PostgreSQL for SCRAM-SHA-256 makes the code unreachable but does not remove it, and `check-payload` reads the dependency manifest rather than tracing execution, so a linked-but-unused crate still fails. Removal requires making the dependency optional upstream, bridged by a patched fork. |
 
   An earlier revision of this record described the `actix-http` path as structural and the largest uncertainty in the estimate. That was wrong: it is gated behind an optional feature. The remaining uncertainty is sqlx.
 * Dropping connectors from the shipped image is a user-visible regression for anyone relying on one today, and it shifts the build-and-maintain cost onto those customers via bring-your-own-connector. The set of excluded connectors must therefore be settled and communicated before the FIPS image becomes the default, and the bring-your-own-connector path must be usable in practice — not merely documented — by that point.
