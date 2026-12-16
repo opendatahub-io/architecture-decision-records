@@ -36,13 +36,14 @@ The first version supports independent benchmark questions and a single final te
 
 | Pipeline input | Role |
 | --- | --- |
-| `custom_rag_secret_name` | Authorized RHOAI Connection to the endpoint or customer proxy. Supplies the HTTPS URL and any credentials. For `responses.v1` it supplies the base URL. For `https_json.v1` it supplies the full operation URL, including the path. |
+| `custom_rag_secret_name` | Authorized RHOAI Connection to the endpoint or customer proxy. Supplies the endpoint URL and any credentials. For `responses.v1` the endpoint URL is the HTTPS base URL. For `https_json.v1` it is the full HTTPS operation URL, including the path. |
 | `custom_rag_config` | One endpoint configuration, with its wire profile, base request, schema, and optional evidence rules. |
 | `search_space_config` | Optional finite candidate choices for that base request. |
-| `test_data_secret_name`, `test_data_bucket_name`, `test_data_key` | Benchmark access and location. See [ADR 0002](./ODH-ADR-0002-experiment-settings.md#benchmark-json). |
+| `test_data_secret_name`, `test_data_bucket_name`, `test_data_key` | Benchmark access and location. Use the row fields in [ADR 0002](./ODH-ADR-0002-experiment-settings.md#benchmark-json) and the Custom RAG document-key rules below. |
 | `eval_embedding_secret_name` | Optional Secret for the evaluation embedding model served through an OpenAI-compatible MaaS gateway or a directly hosted OpenAI-compatible endpoint. Omit it to skip metrics that require embeddings, such as Ragas answer relevancy. |
 | `eval_llm_secret_name` | Secret for the evaluation LLM served through an OpenAI-compatible MaaS gateway or a directly hosted OpenAI-compatible endpoint. Required when a metric eligible for the run makes LLM calls. |
-| `optimization_metric`, `optimization_max_rag_patterns` | Evaluation objective and candidate budget. See [ADR 0005](./ODH-ADR-0005-rag-pattern-evaluation.md). |
+| `optimization_metric` | Required explicit optimization objective. Select a metric eligible for the run. See [ADR 0005](./ODH-ADR-0005-rag-pattern-evaluation.md). |
+| `optimization_max_rag_patterns` | Candidate budget. See [ADR 0005](./ODH-ADR-0005-rag-pattern-evaluation.md). |
 
 Use authorized model Secrets from the run's namespace. Both endpoint types use `OPENAI_BASE_URL` for the API base URL and `OPENAI_MODEL` for the model ID. Authenticated endpoints also require `OPENAI_API_KEY`. The LLM and embedding Secrets can point to the same MaaS gateway and each specify the model ID for its role. [ADR 0002 model Secrets](./ODH-ADR-0002-experiment-settings.md#model-secrets)
 
@@ -61,11 +62,11 @@ Runs using only evaluators that make no model calls can omit both model Secret i
 | `input_path`, `answer_path` | Required for `https_json.v1` only. JSON Pointers relative to the request and response roots, respectively. |
 | `response_schema` | Optional for `https_json.v1` only. When supplied, validate the response against it before extracting the answer or evidence. |
 | `tunable_paths` | Optional for `https_json.v1` only. Lists the existing scalar request fields that candidate overrides may change. Omit it for a fixed request. |
-| `evidence` | Optional extraction rules for retrieved passages and their canonical benchmark document keys. The rule shape depends on the profile. |
+| `evidence` | Optional extraction rules for retrieved passages and, when needed, canonical benchmark document keys. The rule shape depends on the profile. |
 
 The Dashboard and pipeline use the same effective schema, including for fixed runs. Endpoint-supplied schemas use a bounded JSON Schema Draft 2020-12 vocabulary with `type`, `properties`, `required`, `additionalProperties: false`, one `items` schema per array, `enum`, `const`, and numeric, string-length, and array-length bounds. Reject unknown keywords and external references. Schemas, mappings, and other configuration metadata stay out of the HTTP body. The endpoint remains responsible for applying settings, enforcing authorization, and rejecting unsupported combinations.
 
-The Connection controls the HTTPS destination and authentication. Template settings apply to the JSON body. Endpoint owners supply downstream credentials and protocol translation through the endpoint or their proxy.
+The Dashboard labels the destination supplied by the Connection **Endpoint URL**. The Connection controls the HTTPS destination and authentication. Template settings apply to the JSON body. Endpoint owners supply downstream credentials and protocol translation through the endpoint or their proxy.
 
 ### Fixed settings and candidate selection
 
@@ -97,33 +98,34 @@ AutoRAG sends one `POST` with an `application/json` body to the exact HTTPS URL 
 
 1. Check that `input_path` resolves to an existing string placeholder in the base request and points to a string field in the schema. Apply candidate overrides to the base request, replace the placeholder with the benchmark question, and validate the resulting payload before the call. At submission, validate the schema, placeholder mapping, fixed fields, and candidate overrides. Once the pipeline loads the benchmark, validate the composed payload for each preflight and benchmark request before sending it.
 2. Parse the JSON response, validate it against `response_schema` when supplied, then read a non-empty string at `answer_path`. A missing path or a value of the wrong type is a contract failure.
-3. When evidence is configured, resolve the declared result array, passage text, and document keys. The request body and reply use the endpoint owner's field names.
+3. When evidence is configured, resolve the declared result array and passage text. Extract document keys when `document_id_path` is declared. The request body and reply use the endpoint owner's field names.
 
 ### Evidence and metric eligibility
 
 * For `responses.v1`, each rule matches an `output_type` in `output[]` and resolves `results_path` relative to that item. A configuration can declare one rule per output type. A response must contain at least one matching item, and every matching item must contain a valid results array.
 * For `https_json.v1`, the configuration can declare one evidence mapping. Its `results_path` resolves from the response root to an array.
 
-In both profiles, `text_path` and `document_id_path` resolve relative to each result and must yield non-empty strings. Use literal JSON Pointers to address existing values. The endpoint or proxy exposes results as a JSON array.
+In both profiles, `text_path` is required and must resolve relative to each result to a non-empty passage string. `document_id_path` is optional for passage-based metrics. When declared, it resolves relative to each result and must yield a non-empty document key. Use literal JSON Pointers to address existing values. The endpoint or proxy exposes results as a JSON array.
 
-The endpoint or proxy returns the benchmark's canonical document key directly at `document_id_path`. AutoRAG copies it unchanged to `answer_contexts[].document_key` and compares it by exact string equality against the row's `correct_answer_document_keys`. A non-empty string with no match counts as a miss for document-hit metrics, even if it comes from a different namespace. If all returned keys miss, the row records zero document hits. A missing, empty, or non-string ID is a contract error. [Benchmark JSON](./ODH-ADR-0002-experiment-settings.md#benchmark-json)
+Document-hit metrics require `document_id_path` in every declared evidence rule and a non-empty `correct_answer_document_keys` list on every benchmark row. The endpoint owns the corpus and defines the canonical keys used in both the benchmark and the response. AutoRAG populates `answer_contexts[].document_key` only for evidence rules that declare `document_id_path`. It copies returned keys unchanged and scores hits by exact string equality against the benchmark keys. A non-empty string with no match counts as a miss, even if it comes from a different namespace. If all returned keys miss, the row records zero document hits. Runs using question, answer, or passage-based metrics can omit `correct_answer_document_keys`. [Benchmark JSON](./ODH-ADR-0002-experiment-settings.md#benchmark-json)
 
 Emit passages in source order, using output-item and result order for Responses. Preserve duplicates, step boundaries, and source metadata such as scores or queries when provided. Record `context_source: "retrieval_results"` for this evidence. Concatenated results do not establish a global rank or prove which passages generation used.
 
 | Configuration | Eligible objectives |
 | --- | --- |
 | No evidence rules | Objectives that can be computed from the question, answer, and reference answer. Evaluation rows omit `answer_contexts` to indicate unavailable evidence. |
-| Evidence rules declared | Objectives requiring passages or benchmark document identity, provided the benchmark has the required references. A rank-based objective also needs an ordering model the evaluator understands. |
+| Evidence rules with `text_path` | Adds objectives that require passages, such as faithfulness, when their other inputs are available. |
+| Evidence rules with `document_id_path` in every rule and benchmark document keys on every row | Adds document-hit objectives. A rank-based objective also needs an ordering model the evaluator understands. |
 
-An empty array represents a completed retrieval with no matches. Missing evidence, malformed results, and invalid document IDs are contract errors.
+An empty array represents a completed retrieval with no matches. Missing declared evidence, malformed results, and invalid values at a declared `document_id_path` are contract errors.
 
-Hosted web search commonly returns URL citations and source lists. If those are the only evidence, the configuration cannot support metrics such as Faithfulness or Context Precision. The endpoint or proxy must expose the actual retrieved passages and their benchmark document identities to enable those metrics. [Web search citations and sources](https://developers.openai.com/api/docs/guides/tools-web-search)
+Hosted web search commonly returns URL citations and source lists. Metrics such as faithfulness and context precision require the endpoint or proxy to expose the actual retrieved passages. Document-hit metrics also require the benchmark document keys. [Web search citations and sources](https://developers.openai.com/api/docs/guides/tools-web-search)
 
 AutoRAG computes evaluator scores locally. When `eval_embedding_secret_name` is omitted, AutoRAG skips metrics that require embeddings and computes the remaining eligible metrics. A composite objective is eligible only if the configuration and benchmark provide the inputs required by all of its constituent metrics. Unavailable usage is recorded as unavailable.
 
 ### Preflight and failures
 
-Validate the contract, search space, and metric eligibility locally. Reject an `optimization_metric` that requires a skipped metric, including a composite with a skipped constituent. Validate the Secrets for the models used by the remaining metrics, and reject a missing LLM Secret if any of those metrics makes LLM calls. Before probing the RAG endpoint, verify that each model supports its required role at the endpoint configured in its Secret. Preflight sends the same representative benchmark question for the first 10 requests in the normalized candidate sequence, or every request if the sequence is shorter. A fixed run probes its base request. Preflight checks endpoint access, final-answer conformance, and declared evidence. The pipeline records which candidates were probed and their results.
+The Dashboard shows eligible objectives based on the benchmark inputs, declared evidence, and selected evaluator Secrets. Require the user to select an `optimization_metric` explicitly at submission. Validate the contract, search space, and objective eligibility locally. Reject a missing or ineligible objective, including a composite with a skipped constituent. Validate the Secrets for the models used by the metrics scheduled for scoring. Before probing the RAG endpoint, verify that each model supports its required role at the endpoint configured in its Secret. Preflight sends the same representative benchmark question for the first 10 requests in the normalized candidate sequence, or every request if the sequence is shorter. A fixed run probes its base request. Preflight checks endpoint access, final-answer conformance, and declared evidence. The pipeline records which candidates were probed and their results.
 
 Request timeouts, concurrency, and retries are pipeline execution settings. Retry transient failures within the execution budget. A candidate that fails preflight is recorded and excluded. Unprobed candidates remain eligible for evaluation. Preflight calls are separate from benchmark scoring and do not count toward `optimization_max_rag_patterns`.
 
@@ -140,6 +142,19 @@ Stop immediately on endpoint authentication or authorization errors or a confirm
 * `inference.remote_spec` records the Connection reference, optional display name, and a contract snapshot of the resolved profile, effective request schema, base request, any supplied response schema, and the profile's input, output, tuning, and evidence mappings as applicable. Compute `contract_digest` as SHA-256 over the snapshot serialized as canonical JSON. The run also retains the effective search space, evaluation rows, and candidate completeness. [JSON Canonicalization Scheme](https://www.rfc-editor.org/rfc/rfc8785.html)
 * Optimization, generated inference notebooks, and Dashboard testing use the same remote client. Inference supplies a new question, resolves the authorized Connection, and reuses the saved request. The saved configuration supports replay. Endpoint implementation and data may change independently.
 * MLflow uses the parent run and per-pattern child runs from [ADR 0006](./ODH-ADR-0006-mlflow-integration.md). Record the contract digest, optional display name, non-secret settings, metrics, and artifact references.
+
+### Optional RAGAS-compatible export
+
+For optional external scoring in EvalHub, consumers can derive a JSONL file on demand from a candidate's recorded evaluation rows. The format uses one object per benchmark row with a valid response and the field names expected by the RAGAS adapter. [EvalHub RAGAS dataset format](https://github.com/eval-hub/eval-hub-contrib/tree/main/adapters/ragas#dataset-format)
+
+| Export field | Source |
+| --- | --- |
+| `user_input` | Benchmark `question`. |
+| `response` | Captured `answer`. |
+| `reference` | First entry in `correct_answers`, following AutoRAG's Ragas evaluator. Omit if no reference answer is available. |
+| `retrieved_contexts` | Ordered list of passage strings from `answer_contexts[].text`. Omit when evidence is unavailable. Use an empty array when retrieval returned no results. |
+
+`evaluation_results.json` remains the source for row-level scores, retrieval evidence, and document keys. The JSONL export follows the same access and retention rules. [ADR 0005 evaluation results](./ODH-ADR-0005-rag-pattern-evaluation.md#evaluation_resultsjson)
 
 ## Security and privacy
 
@@ -280,5 +295,6 @@ A response for that configuration has this shape.
 ## Related
 
 * [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create) · [File search](https://developers.openai.com/api/docs/guides/tools-file-search) · [Web search](https://developers.openai.com/api/docs/guides/tools-web-search) · [MCP tools](https://developers.openai.com/api/docs/guides/tools-connectors-mcp)
+* [EvalHub SDK live endpoint response collector](https://github.com/eval-hub/eval-hub-sdk#live-endpoint-response-collection-experimental)
 * [Optimization settings and benchmark identity](./ODH-ADR-0002-experiment-settings.md)
 * [RAG pattern inference](./ODH-ADR-0004-rag-pattern-inference.md) · [RAG pattern evaluation](./ODH-ADR-0005-rag-pattern-evaluation.md) · [MLflow integration](./ODH-ADR-0006-mlflow-integration.md)
