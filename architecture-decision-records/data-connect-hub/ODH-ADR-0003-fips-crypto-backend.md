@@ -3,8 +3,9 @@
 |                |            |
 | -------------- | ---------- |
 | Date           | 2026-11-03 |
-| Scope          | Data Connect Hub |
-| Status         | Draft |
+| Last updated   | 2026-12-15 |
+| Scope          | Data Connect Hub Rust services |
+| Status         | Approved |
 | Authors        | [Loic Marchal](@loicmarchal) |
 | Supersedes     | N/A |
 | Superseded by: | N/A |
@@ -13,206 +14,190 @@
 
 ## What
 
-Data Connect Hub's Rust services will perform their cryptography inside the FIPS 140-3 validated OpenSSL provider shipped in the RHEL/UBI9 base image, rather than in a cryptographic library statically linked into our binaries.
+Data Connect Hub's `rest-service` and `flight-service` perform their supported cryptographic operations through the Red Hat Enterprise Linux (RHEL) OpenSSL provider layer, rather than through a crypto implementation statically linked into the service binaries.
 
-Mechanically, this means replacing the `aws-lc-rs` rustls crypto provider with [`rustls-ossl`](https://github.com/latchset/kryoptic/tree/main/rustls/ossl), a rustls `CryptoProvider` implementation that routes every cryptographic primitive to OpenSSL 3's provider layer. The TLS protocol implementation (rustls) and the gRPC stack (tonic, arrow-flight) are unchanged.
+The implemented design has four parts:
+
+1. `rustls` uses `rustls-ossl`, which routes TLS cryptography through OpenSSL.
+2. SQLx, Reqwest, and related client TLS paths use `native-tls`, which is backed by system OpenSSL on RHEL.
+3. S3 SigV4 SHA-256 and HMAC-SHA-256 operations use the `fips-utils` EVP bindings on the same OpenSSL context as `rustls-ossl`.
+4. The service images explicitly activate the RHEL `fips` and `base` providers and set `default_properties = "fips=yes"`; the unvalidated OpenSSL `default` provider is not activated.
+
+Both binaries dynamically link the system `libssl.so.3` and `libcrypto.so.3`. TLS remains implemented by rustls, and the gRPC stack remains tonic and Arrow Flight. No bespoke TLS transport was introduced.
+
+Data Connect Hub itself is not a FIPS-validated module. The supported, conditional operational claim is that the exact tested service images are FIPS-ready when they run on a FIPS-enabled RHEL/OpenShift host with the documented image and environment requirements. The validated cryptographic boundary is the RHEL OpenSSL FIPS provider loaded in each service container.
 
 ## Why
 
-Data Connect Hub must be deployable on OpenShift clusters installed in FIPS mode. Running *on* such a cluster is not sufficient, and this is the single most commonly misunderstood point about the work:
+Data Connect Hub must be deployable on OpenShift clusters installed in FIPS mode. A container inherits the host kernel but not the host userspace, so the kernel's `/proc/sys/crypto/fips_enabled` value cannot activate a statically linked Rust crypto implementation. Such an implementation continues to use non-approved algorithms silently, producing correct handshakes and signatures while bypassing the validated provider.
 
-* The kernel flag `/proc/sys/crypto/fips_enabled` governs the host kernel.
-* Containers inherit the host kernel but **not** its userspace.
-* A cryptographic library statically linked into our image is therefore entirely unaffected by it. It will keep using non-approved algorithms — correctly, silently, and without raising any error.
+Routing application cryptography through OpenSSL also does not automatically make every context use the FIPS provider. RHEL's stock OpenSSL configuration derives the default context's FIPS behavior from the kernel flag, but `rustls-ossl` creates a private library context and does not inherit that setting. Data Connect Hub therefore points `OPENSSL_CONF` at an explicit FIPS configuration that applies to both contexts. Consequently, the startup FIPS flags report the state of the configured OpenSSL contexts; they do not report the state of the host kernel.
 
-Both services are currently in exactly that state. They statically link `rustls` with the `aws-lc-rs` backend and install it explicitly at startup (`main()` in both service binaries, and `build_tls_acceptor()` in `services/flight/src/lib.rs`). None of that code path touches the system's OpenSSL.
-
-A second constraint shapes which module is usable: all FIPS 140-2 certificates moved to the CMVP Historical list in September 2026, so only a module holding an **Active 140-3** certificate can support a new claim.
+FIPS 140-3 validates cryptographic modules, not applications. Data Connect Hub therefore consumes Red Hat's validated module rather than claiming its own certificate. This permits a precise operational claim without misrepresenting the application's status.
 
 ## Goals
 
-* Cryptographic operations in `rest-service` and `flight-service` are performed by a FIPS 140-3 validated module, and no statically linked cryptographic implementation remains in the shipped binaries. Routing our own code to OpenSSL is not sufficient on its own: a linked implementation is reachable whether or not it is called, and is treated as non-compliant by image scanning regardless.
-* The validated module is Red Hat's, obtained from the base image — no third-party certificate is asserted by Data Connect Hub.
-* No bespoke TLS transport. The existing rustls/tonic/arrow-flight stack is retained.
-* The property is **provable** at runtime and in CI, not assumed. A build that cannot reach the validated module must be detectable before release.
-* Services fail closed: a service that cannot establish FIPS operation when required must refuse to start rather than degrade silently.
-* A single shipped image, containing only the connectors able to operate under the validated module. Excluded connectors remain available to customers through the bring-your-own-connector mechanism (ODH-ADR-0002) rather than through a second distributed build.
+* Use the RHEL OpenSSL FIPS provider supplied by the runtime image for the supported TLS and cryptographic operations of `rest-service` and `flight-service`.
+* Avoid statically linked Rust or other non-OpenSSL TLS backends in the production service binaries.
+* Keep the existing rustls, tonic, Arrow Flight, actix-web, and connector architecture.
+* Fail closed when `DCH_REQUIRE_FIPS=1` is set and either OpenSSL context or the rustls configuration cannot establish FIPS operation.
+* Make the property observable through startup logs, negative tests, dynamic linkage checks, dependency-policy checks, and live TLS negotiation.
+* Keep host verification separate from process verification: `/proc/sys/crypto/fips_enabled` must independently report `1` for the supported FIPS-ready deployment claim.
+* Ship one build containing all built-in connectors; connector-specific incompatibilities are enforced by connector configuration or rejected at connection time rather than solved by a second image.
 
 ## Non-Goals
 
-* **Claiming that Data Connect Hub is FIPS validated.** This is not a shortfall of the approach. FIPS 140-3 validates *cryptographic modules* — bounded artifacts with a defined cryptographic boundary and Security Policy — not the products that use them. RHEL and OpenShift are not themselves validated either; their constituent modules are, and they ship into FedRAMP High on that basis. Certificate #4857 belongs to Red Hat's OpenSSL provider, and asserting it as our own is what CMVP rules prohibit.
-
-  The mandates require that a system *use* validated cryptography, not that every application hold a certificate, so the permitted claim discharges the requirement in full: what is excluded is the wording, not the outcome. See *Security and Privacy Considerations* for the permitted and prohibited phrasings.
-* **Shipping a second, non-FIPS image carrying the full connector set.** The shipped image will contain only the connectors that can operate under the validated module; connectors that cannot are dropped rather than preserved in a parallel build. Maintaining two images means two dependency graphs, two sets of CI and container builds, and a per-release decision about which connectors belong in which — a standing cost for a configuration that no FIPS-mode customer can use. Customers needing a connector that is excluded can supply it through the bring-your-own-connector mechanism (ODH-ADR-0002). This is a deferral rather than a permanent position: a non-FIPS variant may be introduced later if demand warrants the duplication.
-* **QUIC / HTTP/3 support.** `rustls-ossl` does not implement rustls' QUIC interface. Data Connect Hub uses gRPC over HTTP/2 and HTTP/1.1 only, with no QUIC or HTTP/3 anywhere in the workspace, so this is not applicable.
+* Claiming that Data Connect Hub is a FIPS-validated cryptographic module.
+* Claiming that the Python SDK, PostgreSQL, `kube-rbac-proxy`, external data services, or the OpenShift platform are covered by this ADR. Those components require separate deployment-specific evidence.
+* Replacing the Go controller's crypto architecture. `dc-controller` is built with Go's `GOEXPERIMENT=strictfipsruntime`; its evidence path is separate.
+* Supporting QUIC or HTTP/3. Data Connect Hub uses HTTP/2 and HTTP/1.1.
+* Providing a blanket release claim. FIPS readiness is conditional on the exact image, host, provider package, and CMVP status, and must be demonstrated per release.
 
 ## How
 
-### The provider architecture
-
-OpenSSL 3 relocated its cryptographic implementations into swappable *providers*, one of which is the FIPS-validated provider. Reaching a provider requires calling OpenSSL through its modern `EVP_*` API. OpenSSL also retains the legacy OpenSSL 1.x low-level API (`RSA_*`, `EC_KEY_*`, `DH_*`) for compatibility, and those entry points dispatch to built-in implementations **without** passing through the provider layer.
-
-rustls separates the TLS protocol from the cryptography and allows the latter to be replaced through its `CryptoProvider` interface. `rustls-ossl` implements that interface on top of the [`ossl`](https://crates.io/crates/ossl) crate, which binds only the modern EVP API:
+### Cryptographic architecture
 
 ```text
-tonic / arrow-flight
-  -> rustls            (TLS protocol: handshake, state machine, record layer)
-    -> CryptoProvider  (pluggable)
-      -> rustls-ossl
-        -> ossl        (EVP-only bindings)
-          -> OpenSSL 3 provider layer
-            -> fips provider  (CMVP certificate #4857)
+tonic / Arrow Flight / actix-web
+  -> rustls or native-tls
+     -> rustls-ossl or OpenSSL bindings
+        -> OpenSSL 3 provider layer
+           -> RHEL FIPS provider
 ```
 
-tonic cooperates with this without modification: it resolves `CryptoProvider::get_default()` first and only falls back to a compiled-in backend when no provider has been installed (tonic 0.14.6).
+The workspace configures `rustls` and `tokio-rustls` without a compiled-in crypto backend. `rustls-ossl` supplies the process-default rustls provider. SQLx uses a pinned fork with PostgreSQL password authentication omitted; other client TLS paths use `native-tls`. Neo4j uses the published `neo4rs` 0.8.1 dependency with its default Ring backend disabled, so Bolt TLS resolves the process-default rustls provider.
 
-### Evidence that the module is present and enforcing
+`rustls-ossl` 0.0.2 and `ossl` 1.5.4 are pinned to upstream Git commit `92f3562f24c7fdf0de3d37969c6c7c5ba7aa9619`. That commit contains fixes needed with RHEL's newer `libcrypto` and frozen 3.0.7 FIPS provider: configured context RNG use, provider-capability signature selection, TLS KDF FIPS reporting, FIPS exclusion of ChaCha20, provider failure propagation, uncompressed EC key shares, and context-aware signature verification FIPS status.
 
-Verified directly, by inspecting the images and by running the provider checks on a FIPS-enabled OpenShift cluster:
+### Explicit FIPS provider activation
 
-| Claim | Evidence |
+Both service images copy `config/openssl/fips.cnf` to `/etc/pki/tls/openssl-fips.cnf` and set `OPENSSL_CONF` to that file. A supported FIPS-ready deployment also sets:
+
+```text
+OPENSSL_CONF=/etc/pki/tls/openssl-fips.cnf
+DCH_REQUIRE_FIPS=1
+```
+
+The configuration:
+
+* activates only the `fips` and `base` providers;
+* sets `default_properties = "fips=yes"`;
+* requires TLS 1.2 or newer;
+* restricts cipher suites to FIPS-compatible AES-GCM choices;
+* restricts key exchange to NIST P-256, P-384, and P-521;
+* enables the RHEL module's TLS 1.2 Extended Master Secret check.
+
+The `base` provider supplies only encoders and decoders that the FIPS provider deliberately omits. The OpenSSL `default` provider is omitted because it would allow `fips=no` algorithm fetches to succeed.
+
+### Fail-closed startup
+
+Both services call `fips_utils::install_crypto_provider()` before accepting traffic. The implementation loads the configured OpenSSL context, obtains the `rustls-ossl` provider, replaces its key-exchange groups with the supported NIST groups, and rejects an incomplete algorithm set.
+
+It then installs the provider as the process default and verifies:
+
+* FIPS status of the private `rustls-ossl` OpenSSL context;
+* FIPS status of the OpenSSL default context used by `native-tls`;
+* rustls provider, cipher-suite, key-exchange, signature-verification, secure-random, key-provider, and configuration FIPS status.
+
+The configuration-level probe includes Extended Master Secret, which the provider-level flag does not cover. When `DCH_REQUIRE_FIPS=1` and any required check is false, the service refuses to start.
+
+### Connector set
+
+The production image retains all built-in connectors:
+
+| Connector | FIPS-mode behavior |
 | --- | --- |
-| A current validated module exists | CMVP certificate **#4857**, "Red Hat Enterprise Linux 9 — OpenSSL FIPS Provider", FIPS 140-3, **Active**, covering RHEL 9.2–9.8 |
-| A UBI9 image carries the certified module | `ubi9/ubi-minimal:9.7` ships `openssl-fips-provider-3.0.7-8.el9.x86_64`, which reports module version `3.0.7-395c1a240fbfffd8` — an exact match against the certificate |
-| The provider loads and enforces | `fips` provider active; MD5 rejected with `inner_evp_generic_fetch:unsupported` |
-| The cluster kernel is in FIPS mode | `/proc/sys/crypto/fips_enabled` reports `1` |
-| **The current runtime base carries the certified module** | **No.** See below — unresolved. |
+| PostgreSQL | TLS and optional client-certificate authentication use system OpenSSL; password authentication is rejected. |
+| SQLite | Local access is supported; user-requested `random()` and `randomblob()` SQL functions are denied. |
+| Elasticsearch | TLS uses system OpenSSL. |
+| Milvus | TLS uses system OpenSSL. |
+| Neo4j | Bolt TLS uses the process-default OpenSSL-backed rustls provider. |
+| S3 | TLS and SigV4 SHA-256/HMAC use system OpenSSL. |
+| URI | TLS uses system OpenSSL; no request signing is required. |
 
-Note that the RPM release and the module version are different identifiers. Red Hat rebuilds the provider package while keeping the certified binary module unchanged, so `-6.el9` and `-8.el9` both report `3.0.7-395c1a240fbfffd8`. **The module version string is the authoritative identifier**, not the package release.
+Unencrypted endpoints remain available for trusted-network compatibility, but they are not a TLS configuration and do not alter the FIPS crypto boundary.
 
-#### Unresolved: the runtime base image does not carry the certified module
+### Verification
 
-The runtime stage moved to `registry.redhat.io/ubi9/ubi-minimal-pqc` for post-quantum support. That image ships `openssl-fips-provider-3.0.7-11.el9_8`, which reports module version **`3.0.7-cda111b5812c30d4`** — a different binary module, appearing on no published certificate. A "RHEL 9 — OpenSSL FIPS Provider" entry is on CMVP's Modules In Process list, plausibly the revalidation for it, but *in process is not validated*. The certified build is not installable from the UBI repositories.
+Implemented controls include:
 
-Two observations:
+* `cargo deny check` bans direct use of non-OpenSSL and pure-Rust crypto implementations and fails new dependent paths.
+* The Elasticsearch FIPS build uses `cargo tree` to reject `ring` and `aws-lc-rs` in that connector's production dependency graph; release evidence repeats equivalent graph checks for every service and connector.
+* `cargo test -p fips-utils` covers environment parsing, both OpenSSL context checks, SHA-256, HMAC-SHA-256, and NIST key exchange.
+* `make test-fips-negative-rest` and `make test-fips-negative-flight` start release binaries with only OpenSSL's algorithm-free `base` provider; startup must fail even when `DCH_REQUIRE_FIPS=0`.
+* `make test-fips-policy-rest` and `make test-fips-policy-flight` verify the configured cipher and key-exchange policy.
+* Container variants run the same tests against the shipped UBI images.
+* `make verify-fips-cluster` independently verifies `/proc/sys/crypto/fips_enabled` on the node, then verifies strict startup, every FIPS status flag, and REST/Flight health on the exact cluster deployment.
+* Release evidence must also record image digests, package versions, the FIPS provider module version and active CMVP certificate, dynamic linkage, logs, and live TLS 1.2/1.3 negotiation using approved AES-GCM suites and NIST curves.
 
-- **In FIPS mode the PQC base provides no benefit.** Post-quantum algorithms arrived in OpenSSL 3.5; the validated provider is frozen at 3.0.7 and cannot offer ML-KEM. Under FIPS mode the default property query routes to that provider, so PQC algorithms are unavailable regardless of base image. The PQC variant's value is for non-FIPS deployments.
-- Pinning the runtime base to an image carrying a certified module — `ubi9/ubi-minimal:9.7` today — restores coverage with a one-line change, but is a holding position rather than a durable answer, since each new RHEL minor raises the question again.
-
-Until this is settled, Data Connect Hub **cannot claim to utilize a validated module in the image it currently ships**, irrespective of the crypto backend decision recorded here. The decision itself is unaffected: it concerns how our code reaches the system provider, not which build of that provider the base image happens to carry.
-
-Two further details are easy to get wrong and are recorded deliberately:
-
-* **The validated boundary is `openssl-fips-provider`, not `openssl-libs`.** Red Hat ships them as separate packages on purpose: the provider is version-frozen at 3.0.7 to remain inside the certificate, while `openssl-libs` advances independently (3.5.1 in the image above). Any pin or runtime assertion must target the provider package.
-* **An active `default` provider is not a failure signal.** Enforcement comes from the default property query (`fips=yes`) on the library context. The `base`, `default` and `fips` providers can all be loaded simultaneously while non-approved algorithms are still correctly refused.
-
-### Changes to the services
-
-**Dependencies.** `rustls-ossl` replaces `aws-lc-rs` as the crypto provider. The tonic TLS feature changes from `tls-aws-lc` to `tls-native-roots` (`services/rest/Cargo.toml`, `services/flight/Cargo.toml`), which enables tonic's TLS support without compiling in a Rust crypto backend — tonic declares `tokio-rustls` with `default-features = false`, so no backend is forced. The workspace `rustls` and `tokio-rustls` declarations drop their `aws_lc_rs` features. `arrow-flight` requires no change: it already declares tonic with `default-features = false` and no TLS features.
-
-**Provider installation.** The two startup install sites — `main()` in each service binary — switch to `rustls_ossl::default_provider()`. The provider is restricted before installation so that every component it contains reports FIPS status — see *Key exchange groups* below.
-
-**Flight listener.** `flight-service` already constructs its own `rustls::ServerConfig` through `builder_with_provider`, derives a provider to enforce the configured cipher suites, sets ALPN `h2`, and passes the resulting `tokio_rustls::TlsAcceptor` to tonic via `serve_with_incoming_shutdown` (`build_tls_acceptor()` and `start_server()` in `services/flight/src/lib.rs`). This is the pattern that gives us direct control over the rustls configuration, and it means no change to tonic's API surface is required. The legacy `ServerTlsConfig` path in `configure_tls()` is to be consolidated onto the same route.
-
-**Builder image.** `openssl-devel` is added to the builder stage of both Containerfiles. The runtime stage already contains the provider by virtue of the UBI9 base image.
-
-### Key exchange groups and Extended Master Secret
-
-`CryptoProvider::fips()` is an `.all()` across every configured component (rustls 0.23.45): a single component reporting `false` makes the whole provider report `false`. `rustls-ossl` reports per-algorithm status by querying the live OpenSSL context for actual availability (`src/hash.rs`, `src/hmac.rs`, `src/keyex.rs`) rather than returning a single global flag, which is the behaviour we want — but the resulting group list must still be verified on-cluster rather than assumed.
-
-This matters more than a reporting detail, because rustls derives its Extended Master Secret requirement from it:
-
-```rust
-// rustls 0.23.45: ServerConfig::builder() and ClientConfig::builder()
-let require_ems = self.provider.fips();
-```
-
-EMS (RFC 7627) is mandatory under **FIPS 140-3 Implementation Guidance section D.Q, "Transition of the TLS 1.2 KDF to Support the Extended Master Secret"** — a TLS 1.2 connection without it uses a KDF that is no longer approved. Because the flag is derived from the provider, a provider that reports non-FIPS silently disables EMS as well. Getting the provider to report correctly is therefore a correctness requirement, not cosmetics.
-
-### Proving it, rather than trusting it
-
-The failure mode this decision must defend against is specific: cryptography that executes outside the validated module returns **correct results**. Handshakes succeed, tests pass, logs are clean, and FIPS status may still be reported as true. It is undetectable by functional testing.
-
-Two controls address this:
-
-1. **Negative test against the `base` provider.** CI runs the TLS test suite against an OpenSSL configuration in which only the `base` provider — which implements no algorithms — is active. Any operation correctly routed through the provider layer *must* fail under that configuration. An operation that succeeds was computed outside any provider and is a defect. This technique is borrowed from `rustls-openssl`'s own test suite and works regardless of which provider crate is used.
-2. **Fail-closed startup assertion.** When FIPS operation is required, services assert `ServerConfig::fips()` / `ClientConfig::fips()` at startup and refuse to start otherwise. Note this is the correct assertion: `CryptoProvider::fips()` covers only the primitives, while the config-level call additionally accounts for TLS protocol-level requirements such as EMS.
-
-`check-payload` image scanning provides a third, independent check at image level. Dynamic linkage to the system OpenSSL is the case it recognises natively as compliant.
-
-## Open Questions
-
-* Which runtime base image carries a certified module? The current base ships an uncertified provider build (see *Unresolved* above), and the PQC and FIPS goals appear mutually exclusive while the validated provider remains frozen at OpenSSL 3.0.7.
-* Does `rustls-ossl`'s key exchange group list resolve to an all-FIPS set under RHEL's FIPS provider, or must groups be restricted explicitly before installing the provider? Its X25519 branch reports *availability* in the OpenSSL context as its FIPS answer, which conflates "the provider offers this" with "this is approved."
-* By what route is `md-5` removed from `sqlx-postgres`? It is an unconditional dependency, so the options are an upstream change making it optional, a patched fork bridging until that lands, or both. A git-sourced patch may not survive hermetic builds, which would force a vendored or separately published fork.
-* Can `neo4rs` be redirected to the system TLS implementation, or must the `neo4j` connector be excluded from the shipped image?
-* Does PostgreSQL password authentication remain usable under FIPS, or is client-certificate authentication required?
+The negative test proves routing: cryptography correctly sent through the provider layer cannot obtain an algorithm from the base-only configuration. Functional success under that configuration would demonstrate that an operation bypassed OpenSSL and must be treated as a defect.
 
 ## Alternatives
 
-### `aws-lc-rs` with the `fips` feature
+### `aws-lc-rs`
 
-rustls' own upstream-supported FIPS path: `rustls = { features = ["fips"] }` statically links AWS-LC-FIPS, covered by CMVP certificate #4816.
+Continue using the original statically linked provider, optionally with its FIPS feature.
 
-**Tradeoffs:** The smaller code change by some margin — tonic would need no modification at all, the crypto provider *is* the validated module so no binding layer can misroute calls, and the semantics are documented upstream. Rejected on compliance grounds rather than engineering grounds. Using a third-party validated module places the burden of evidence on that vendor, and it leaves an unanswered question about whether compiling the module from source in our own UBI9 builder keeps us inside a *tested operational environment* on certificate #4816 or drops us to vendor affirmation — a question that surfaces at audit rather than at build time. It would also require a `fips_certified_modules` entry to be accepted by `check-payload`, whereas system OpenSSL linkage is recognised natively. Red Hat compliance was consulted and advised against this option.
+**Rejected:** it bypasses the RHEL provider layer in the shipped container and would assert a third-party module rather than Red Hat's platform module. Its compiled-in backend remains reachable regardless of runtime configuration.
 
 ### `rustls-openssl`
 
-An alternative rustls `CryptoProvider` backed by OpenSSL, maintained independently ([tofay/rustls-openssl](https://github.com/tofay/rustls-openssl)).
+Use the alternate OpenSSL-backed rustls provider.
 
-**Tradeoffs:** Considerably more mature — ten releases since November 2024 and roughly 354,000 downloads, against `rustls-ossl`'s single `0.0.1` release. However it is built on the `openssl` crate, which wraps both the modern EVP API and the deprecated OpenSSL 1.x low-level API, so provider misrouting is possible by construction. This is not hypothetical: until September 2026 its ECDHE key generation called `EC_KEY_generate_key`, generating private keys outside the module boundary on every P-256/P-384 handshake while handshakes completed normally. It has since migrated to provider APIs for OpenSSL 3 targets. Additionally, all of its FIPS status methods return the same process-global flag, so the same class of defect would not be reflected in its reporting. Retained as the fallback if `rustls-ossl` proves unsuitable; the two are interchangeable at the same interface.
+**Rejected as primary:** earlier versions used legacy OpenSSL APIs for some key operations, which could execute outside the provider boundary while handshakes still succeeded. It also used process-global FIPS reporting. It remains an interface-compatible fallback if `rustls-ossl` becomes unsuitable.
 
-### Hand-built `tokio-openssl` transport for tonic
+### Hand-built `tokio-openssl` transport
 
-Terminate TLS with OpenSSL directly and hand tonic pre-encrypted streams through `connect_with_connector` and `serve_with_incoming`.
+Terminate TLS directly with OpenSSL and adapt tonic streams manually.
 
-**Tradeoffs:** Initially assessed as the only route. Substantially more work than any alternative considered, and it carries a permanent cost: implementing `tonic::transport::server::Connected`, negotiating ALPN `h2` manually, forgoing `ClientTlsConfig`/`ServerTlsConfig` entirely, and owning a transport layer whose internals have changed across recent tonic major versions. Unnecessary once the pluggable-provider route was identified: rustls remains the TLS implementation and only the cryptography is redirected.
+**Rejected:** it requires owning ALPN negotiation, connection traits, and a transport implementation across tonic releases. The provider interface removes that need while preserving rustls and tonic.
 
-### Platform TLS termination
+### Platform or mesh TLS termination
 
-Move TLS off the `rest-service` → `flight-service` hop entirely, terminating at a service mesh sidecar as `rest-service`'s inbound traffic already does.
+Move all TLS to an ingress, sidecar, or mesh.
 
-**Tradeoffs:** Would remove tonic from the problem completely. Rejected as the primary mechanism because it reassigns responsibility rather than discharging it — the auditor's question becomes whether the mesh's cryptography is validated — and because it would require the deployment to mandate a sidecar, leaving any non-mesh installation carrying plaintext gRPC. Remains available as a defence-in-depth measure and is not precluded by this decision.
+**Rejected as primary:** it moves the compliance question to another component and requires deployment-specific infrastructure. It does not provide evidence for internal service-to-service cryptography and may leave plain HTTP when no mesh is installed.
 
 ## Security and Privacy Considerations
 
-* **Permitted claim language.** Data Connect Hub *utilizes* the Red Hat Enterprise Linux 9 OpenSSL FIPS provider (CMVP certificate #4857). It must not be described as "FIPS validated", "FIPS compliant", or "FIPS enabled" — the first asserts a certificate that belongs to Red Hat, and the latter two are prohibited outright by FedRAMP in authorization documentation. This constraint applies to release notes, user documentation and UI text, not only to formal compliance submissions. See *Non-Goals* for why validation of the product itself is not available.
-* **The unqualified claim depends on removing statically linked cryptography.** Until the RustCrypto paths described under *Risks* are eliminated, it is not true that *all* of Data Connect Hub's cryptographic operations are performed by the validated module, and the claim must be qualified accordingly. Removing them is therefore what unlocks the strongest permissible statement, not merely a dependency cleanup.
-* **Silent failure is the dominant risk.** Cryptography performed outside the validated module produces correct output and working connections. No functional test detects it. The negative-test control described under *How* is the primary mitigation and should be treated as a release gate rather than an optional check.
-* **Extended Master Secret.** Because rustls derives `require_ems` from the provider's FIPS status, a provider that under-reports its status will also disable a mandatory protocol-level FIPS requirement. The two failures are coupled.
-* **Reduced algorithm set.** Operating under the FIPS provider restricts the available cipher suites and key exchange groups. Interoperability with external data sources that cannot negotiate an approved suite will fail at connection time; this is the intended behaviour and should be documented per connector.
+* Permitted wording is conditional and operational: the tested images are FIPS-ready on a FIPS-enabled RHEL/OpenShift host because their supported cryptography uses the RHEL OpenSSL FIPS provider. Data Connect Hub must not be called "FIPS validated", "FIPS compliant", or "FIPS enabled".
+* The claim applies to a specific image and host, not to every deployment configuration.
+* FIPS mode reduces the available algorithm set. External services that cannot negotiate an approved suite fail at connection time; this is intended.
+* The OpenSSL default provider is deliberately omitted. Its presence would undermine the `fips=yes` property query by permitting non-approved fetches.
+* The private `rustls-ossl` context and native-TLS default context can have different FIPS states; startup checks and release evidence must cover both.
+* Extended Master Secret is mandatory for approved TLS 1.2 KDF use and is checked through the config-level rustls probe.
 
 ## Risks
 
-* `rustls-ossl` is at version `0.0.1` with a single published release and a correspondingly small user base, so defects are more likely to surface here first than in a widely deployed crate. Accepted on the basis that its author is a Red Hat engineer who has confirmed it is suitable for production use, that the dependency is pinned to an exact version, and that `rustls-openssl` remains a drop-in fallback at the same interface.
-* Removing statically linked Rust cryptography is required by the first goal, not deferred by it: such code bypasses OpenSSL entirely, is unaffected by FIPS mode, and fails silently — the algorithm returns a correct result and nothing is logged. Adopting the validated module exposes this rather than closing it, because it becomes the only thing standing between the binaries and the claim. The risk is that one path is not removable by configuration and depends on an upstream change. Known paths:
-
-| Path | Removal |
-| --- | --- |
-| `sha1` ← `actix-http` ← `actix-web` | A feature flag. `sha1` is an optional dependency of `actix-http`, gated behind `ws`, which `actix-web` enables by default. Nothing in the workspace uses WebSockets, so building `actix-web` with `default-features = false` and the default list minus `ws` removes it. |
-| `sha1` ← `reqsign` ← `opendal` | Object-storage request signing, used by the `s3` and `uri` connectors. Removed by excluding those connectors from the shipped image, which this decision already anticipates. |
-| `md-5` ← `sqlx-postgres` | The hard case, and the only one not solvable by configuration. `md-5` is an unconditional dependency of `sqlx-postgres` — not optional, not feature-gated — used for legacy PostgreSQL password authentication. Configuring PostgreSQL for SCRAM-SHA-256 makes the code unreachable but does not remove it, and `check-payload` reads the dependency manifest rather than tracing execution, so a linked-but-unused crate still fails. Removal requires making the dependency optional upstream, bridged by a patched fork. |
-
-  An earlier revision of this record described the `actix-http` path as structural and the largest uncertainty in the estimate. That was wrong: it is gated behind an optional feature. The remaining uncertainty is sqlx.
-* Dropping connectors from the shipped image is a user-visible regression for anyone relying on one today, and it shifts the build-and-maintain cost onto those customers via bring-your-own-connector. The set of excluded connectors must therefore be settled and communicated before the FIPS image becomes the default, and the bring-your-own-connector path must be usable in practice — not merely documented — by that point.
-* `rustls-ossl` is not rustls' upstream-supported FIPS path. The two authorities point in opposite directions — rustls recommends certificate #4816, Red Hat recommends its own module — and this decision consciously follows Red Hat.
-* From rustls 0.24, a crypto provider must be supplied explicitly when constructing `ClientConfig`/`ServerConfig` rather than installed process-wide. `rustls-ossl` currently constrains rustls to `>=0.23.37, <0.24`. The process-default installation pattern is therefore not a permanent shape.
-* No build has yet been produced demonstrating Data Connect Hub binaries resolving their cryptography to the validated provider. Until that exists, every claim in this record is about the design rather than the artifact.
+* The RHEL OpenSSL provider is version-frozen independently from `libcrypto`. Every release must verify the exact runtime package, module version, and active CMVP certificate; package release numbers and library versions are not substitutes for module identity.
+* `rustls-ossl` is young and currently pinned to a Git commit containing FIPS fixes. The patch must be tracked and removed only when equivalent fixes are released upstream.
+* Supply-chain policy is a tripwire, not proof. It cannot detect vendored crypto, standard-library hashers, or unlisted crates. Runtime and negative tests remain release gates.
+* Passing `check-payload` proves linkage but does not prove that each application context enables the FIPS provider. Runtime evidence is still required.
+* The explicit image configuration can activate the FIPS provider and make every startup FIPS flag report `true` even when `/proc/sys/crypto/fips_enabled` is `0`. Those flags prove the application contexts are using the FIPS provider; they do not prove that the host kernel is in FIPS mode. `DCH_REQUIRE_FIPS=1` is therefore a process-level enforcement gate, not a host-level gate, and the separate host check is required for the supported FIPS-ready claim.
+* Whole-product compliance still requires separate evidence for the controller, Python SDK, database, sidecars, and external services.
+* Unencrypted connector endpoints are functionally supported but expose data in transit; they are outside the TLS-related FIPS boundary and should be restricted to trusted networks.
 
 ## Stakeholder Impacts
 
-| Group                         | Key Contacts     | Date       | Impacted? |
-| ----------------------------- | ---------------- | ---------- | --------- |
-| Data Connect Hub maintainers  |                  |            | Yes |
-| ODH operator team             |                  |            | Yes |
+| Group                         | Key Contacts       | Date       | Impacted? |
+| ----------------------------- | ------------------ | ---------- | --------- |
+| Data Connect Hub maintainers  |                    | 2026-12-15 | Yes |
+| ODH operator team             |                    | 2026-12-15 | Yes |
 | Red Hat compliance            | Jean-Philippe Jung | 2026-10-13 | Yes |
-| Customers deploying on FIPS clusters |           |            | Yes |
+| Customers deploying on FIPS clusters |             | 2026-12-15 | Yes |
 
 ## References
 
 * ODH-ADR-0001-data-connect-hub — foundational architecture for Data Connect Hub
 * ODH-ADR-0002-bring-your-own-connector — custom connector deployment model
-* CMVP certificate #4857 — Red Hat Enterprise Linux 9 OpenSSL FIPS Provider
+* `config/openssl/fips.cnf` (data-connect-hub) — explicit FIPS provider and TLS policy
+* `libs/fips-utils/src/lib.rs` (data-connect-hub) — provider installation and fail-closed checks
+* `deny.toml` (data-connect-hub) — crypto dependency boundary
 * <https://access.redhat.com/compliance/fips> — Red Hat FIPS compliance status
-* <https://github.com/latchset/kryoptic/tree/main/rustls/ossl> — `rustls-ossl` crypto provider
-* <https://docs.rs/rustls/latest/rustls/manual/_06_fips/index.html> — rustls FIPS guidance
 * <https://github.com/openshift/check-payload> — OpenShift FIPS image scanner
-* `docs/user-guide/connectors.md` (data-connect-hub) — per-connector FIPS-mode status
 
 ## Reviews
 
-| Reviewed by                   | Date       | Notes |
-| ----------------------------- | ---------  | ------|
-| Jean-Philippe Jung            | 2026-10-13 | Red Hat compliance. Advised against a third-party validated module; confirmed the RHEL OpenSSL module is validated and approved the approach. |
-| Simo Sorce                    |            | Author of `ossl` and `rustls-ossl`. Confirmed the crate is suitable for this use; noted it does not support QUIC, which does not apply to Data Connect Hub. |
-|                               |            |       |
+| Reviewed by        | Date       | Notes |
+| ------------------ | ---------- | ----- |
+|                    |            |       |
