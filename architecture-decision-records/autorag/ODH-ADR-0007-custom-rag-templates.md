@@ -36,7 +36,7 @@ The first version supports independent benchmark questions and a single final te
 
 | Pipeline input | Role |
 | --- | --- |
-| `custom_rag_secret_name` | Authorized RHOAI Connection to the endpoint or customer proxy. Supplies the endpoint URL and any credentials. For `responses.v1` the endpoint URL is the HTTPS base URL. For `https_json.v1` it is the full HTTPS operation URL, including the path. |
+| `custom_rag_secret_name` | Name of the Secret backing the authorized [HTTP Endpoint Connection](#http-endpoint-connection) for the RAG application or customer proxy. |
 | `custom_rag_config` | Endpoint configuration with a wire profile, base request, profile-specific settings, and optional evidence rules. |
 | `search_space_config` | Required for both profiles. Supply a non-empty `candidate_sets` list. Use `candidate_sets: [{}]` to evaluate the base request once. |
 | `test_data_secret_name`, `test_data_bucket_name`, `test_data_key` | Benchmark access and location. See [Custom RAG benchmark data](#custom-rag-benchmark-data). |
@@ -45,7 +45,20 @@ The first version supports independent benchmark questions and a single final te
 | `optimization_metric` | Required evaluator-qualified objective ID. Select an eligible metric explicitly, including for fixed runs. |
 | `optimization_max_rag_patterns` | Positive integer limiting how many candidates start benchmark evaluation. Defaults to 5 as in [ADR 0002](./ODH-ADR-0002-experiment-settings.md#pipeline-parameters). |
 
-Use authorized model Secrets from the run's namespace. Both endpoint types use `OPENAI_BASE_URL` for the API base URL and `OPENAI_MODEL` for the model ID. Authenticated endpoints also require `OPENAI_API_KEY`. The LLM and embedding Secrets can point to the same MaaS gateway and each specify the model ID for its role. [ADR 0002 model Secrets](./ODH-ADR-0002-experiment-settings.md#model-secrets)
+### HTTP Endpoint Connection
+
+Both wire profiles use the same RHOAI **HTTP Endpoint** Connection type. The Dashboard uses Connection type metadata to identify compatible Connections and labels the destination **Endpoint URL**. AutoRAG reads two keys from the referenced Secret in the run's namespace.
+
+| Secret key | Requirement |
+| --- | --- |
+| `ENDPOINT_URL` | Required. For `responses.v1`, supply the HTTPS base URL, optionally ending in `/v1`. For `https_json.v1`, supply the full HTTPS operation URL, including the path. |
+| `API_KEY` | Optional. Supply the raw token. AutoRAG sends `Authorization: Bearer <API_KEY>` when the key is present. Omit the key for unauthenticated requests. |
+
+AutoRAG uses these rules for preflight, benchmark evaluation, and replay. A customer proxy can handle other authentication schemes required by downstream services.
+
+### Evaluator model Secrets
+
+Use authorized model Secrets from the run's namespace. MaaS and directly hosted evaluator models use `OPENAI_BASE_URL` for the API base URL and `OPENAI_MODEL` for the model ID. Authenticated endpoints also require `OPENAI_API_KEY`. The LLM and embedding Secrets can point to the same MaaS gateway and each specify the model ID for its role. [ADR 0002 model Secrets](./ODH-ADR-0002-experiment-settings.md#model-secrets)
 
 Runs using only evaluators that make no model calls can omit both model Secret inputs. AutoRAG uses the same evaluator models for every candidate in the experiment. `custom_rag_config.request.model` belongs to the RAG endpoint's request, and `custom_rag_secret_name` supplies that endpoint's Connection.
 
@@ -74,7 +87,7 @@ Validate each supplied reference field as a non-empty array of non-empty strings
 
 The Dashboard and pipeline apply the same validation rules to fixed runs and sweeps. Mappings and other configuration metadata stay out of the HTTP body. The endpoint remains responsible for applying settings, enforcing authorization, and rejecting unsupported combinations.
 
-The Dashboard labels the destination supplied by the Connection **Endpoint URL**. The Connection controls the HTTPS destination and authentication. Template settings apply to the JSON body. Endpoint owners supply downstream credentials and protocol translation through the endpoint or their proxy.
+Template settings apply to the JSON body. Endpoint owners supply downstream credentials and protocol translation through the endpoint or their proxy.
 
 ### Fixed settings and candidate selection
 
