@@ -1,15 +1,15 @@
 # Open Data Hub - Training as a Service in RHOAI Technical Preview
 
-|                |                                                                                                                                                                                                 |
-|----------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Date           | October 26, 2026                                                                                                                                                                                |
-| Scope          | Training as a Service (TaaS), Distributed Workloads                                                                                                                                             |
-| Status         | Pending                                                                                                                                                                                        |
-| Authors        | Umberto Manganiello                                                                                                                                                                             |
-| Supersedes     | N/A                                                                                                                                                                                             |
-| Superseded by: | N/A                                                                                                                                                                                             |
-| Tickets        | [RHAIRFE-3342](https://redhat.atlassian.net/browse/RHAIRFE-3342), [RHAISTRAT-2712](https://redhat.atlassian.net/browse/RHAISTRAT-2712)                                                          |
-| Other docs:    | [Module Onboarding ADR](../operator/ODH-ADR-Operator-0012-module-onboarding.md); [Gateway API Authentication ADR](../operator/ODH-ADR-Operator-0012-gateway-api-authentication-architecture.md) |
+|                |                                                                                                                                                                                                      |
+|----------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Date           | October 26, 2026                                                                                                                                                                                     |
+| Scope          | Training as a Service (TaaS), Distributed Workloads                                                                                                                                                  |
+| Status         | Approved                                                                                                                                                                                             |
+| Authors        | Umberto Manganiello                                                                                                                                                                                  |
+| Supersedes     | N/A                                                                                                                                                                                                  |
+| Superseded by: | N/A                                                                                                                                                                                                  |
+| Tickets        | [RHAIRFE-3686](https://redhat.atlassian.net/browse/RHAIRFE-3686), [RHAIRFE-3751](https://redhat.atlassian.net/browse/RHAIRFE-3751), [RHAIRFE-3752](https://redhat.atlassian.net/browse/RHAIRFE-3752) |
+| Other docs:    | [Module Onboarding ADR](../operator/ODH-ADR-Operator-0012-module-onboarding.md); [Gateway API Authentication ADR](../operator/ODH-ADR-Operator-0012-gateway-api-authentication-architecture.md)      |
 
 ## What
 
