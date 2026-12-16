@@ -1,0 +1,91 @@
+# ODH-ADR-0001-Tokenomics Addendum 1: Per-User Budget Allocation
+
+|                |            |
+| -------------- | ---------- |
+| Date           | 2026-12-16 |
+| Scope          | AI Gateway Tokenomics |
+| Status         | Approved |
+| Authors        | Marius Danciu |
+| Parent ADR     | [ODH-ADR-0001-Tokenomics](ODH-ADR-0001-Tokenomics.md) |
+| Supersedes     | N/A |
+| Superseded by: | N/A |
+| Tickets        | |
+| Other docs:    | none |
+
+## What
+
+This addendum introduces a per-user allocation mode for BudgetPolicy, allowing each user to get their own individual balance counter instead of sharing a single pool with all other subjects in the policy.
+
+## Why
+
+The shared budget model in ODH-ADR-0001 covers the common case where a team or organization draws from a single pool. However, customers also need per-member enforcement — giving each user their own individual cap under a group or organization policy. This restores the per-member enforcement capability from the v1 quota model (MaaSSubscription) while preserving shared budgets as the default.
+
+## Changes to the Parent ADR
+
+### BudgetPolicy: `options` Field
+
+A new optional `options` field is added to BudgetPolicy, stored as a JSONB column on `budget_policies`. It holds a `PolicyOptions` object that currently supports only `allocation`, but the JSONB structure allows future knobs to be added without schema migrations.
+
+| Field | Type | Description |
+|---|---|---|
+| `options` | optional | Extensible policy settings stored as JSONB. Currently supports `allocation` (see below) |
+
+When `options` is `NULL` or `allocation` is absent, the policy defaults to `"shared"`.
+
+### Per-User Allocation
+
+By default, all subjects sharing a BudgetPolicy draw from a single shared balance counter (`ai-metering:{tenant}:balance:{budget_id}`). This is the `"shared"` allocation mode. When a policy sets `options.allocation` to `"user"`, each user gets their own individual balance counter keyed as `ai-metering:{tenant}:balance:{budget_id}:user:{user}`. The budget's `limit` applies individually per user.
+
+| Allocation | Balance key | Behavior |
+|---|---|---|
+| `shared` (default) | `ai-metering:{tenant}:balance:{budget_id}` | One pool for all subjects — the existing behavior |
+| `user` | `ai-metering:{tenant}:balance:{budget_id}:user:{user}` | Each user gets their own counter; the budget's `limit` applies individually per user |
+
+The `user:` qualifier in the key makes the namespace extensible for future scoping dimensions (e.g., `group:`, `team:`) without ambiguity.
+
+### End-to-End Flow
+
+- **Ingest:** When a usage event arrives and the matched policy has `"user"` allocation, the Metering Service decrements the per-user balance key instead of the shared key.
+- **Flag recompute:** Admission flags are derived from the per-user balance when the policy allocation is `"user"`. The most-restrictive-wins fold still applies — if either the shared or per-user counter for any applicable policy is exhausted, the user is denied.
+- **Renewal and reconcile:** The Metering Service rebuilds per-user balance keys by iterating the distinct users found in the charge ledger (`ListChargeTargets`) and summing each user's individual spend.
+- **Admission crate:** No changes needed. The crate reads admission flags (`admit:{kind}:{name}:{hash}`), not balance keys. Per-user allocation changes which balance key the Metering Service reads when deriving the flag, but the flag schema and the crate's read contract are unchanged.
+
+### Allocation Behavior per Subject Kind
+
+| Subject kind | `allocation: "user"` effect |
+|---|---|
+| `tenant` | Every user in the tenant gets their own individual counter |
+| `organization` | Every user in that organization gets their own counter |
+| `group` | Every user in that group gets their own counter |
+| `user` | No-op — a user-level subject already targets exactly one user, so the balance is inherently per-user regardless of the allocation setting |
+
+Per-user allocation is most naturally used at the group or organization level, where a budget gives each member their own individual cap. Using it at the tenant level is possible but means every user in the tenant gets an independent balance — which may be the desired behavior for flat per-user quotas. When a tenant-level per-user policy and a group-level per-user policy both apply to the same user (with different budgets), the most-restrictive-wins rule applies across all applicable balances.
+
+### Redis Operations (amended)
+
+The Account and Renew operations from the parent ADR are extended:
+
+- **Account (Metering Service, per event):** `DECRBY {tenant}:balance:{budget_id} <actual_bu_cost>` (shared allocation) or `DECRBY {tenant}:balance:{budget_id}:user:{user} <actual_bu_cost>` (per-user allocation) followed by `SET` on the flags that changed. The balance may go negative (overage).
+- **Renew (Metering Service, per period):** `SET {tenant}:balance:{budget_id} <new_balance>` — set balance to `limit`, or to `limit - previous_overage` when `deduct_overage` is enabled on the policy. For per-user allocation, each user's key is renewed individually by rebuilding from the ledger.
+
+### Redis Key Pattern (new)
+
+| Key pattern | Type | Description |
+|---|---|---|
+| `ai-metering:{tenant}:balance:{budget_id}:user:{user}` | integer | Current BU balance for a per-user-allocation budget, scoped to one user. Same lifecycle as the shared balance key but tracked individually |
+
+### Example: Per-User Balance Keys
+
+```
+# Per-user balance keys (when a policy has options.allocation = "user"):
+ai-metering:acme-corp:balance:budget-team:user:alice    → 8200     # alice's individual balance
+ai-metering:acme-corp:balance:budget-team:user:bob      → 3100     # bob's individual balance
+```
+
+### Postgres Schema (amended)
+
+The `budget_policies` table gains one column:
+
+| Column | Type | Description |
+|---|---|---|
+| `options` | jsonb | Extensible policy settings. Currently holds `allocation` (`"shared"` or `"user"`). Nullable — `NULL` means all defaults (shared allocation) |
