@@ -460,12 +460,12 @@ rank-specific contract would require the training runtime to identify or funnel 
 
 ## Stakeholder Impacts
 
-| Group                        | Key Contacts | Date       | Impacted? |
-|------------------------------|--------------|------------|-----------|
-| Distributed Workloads / TaaS | TBD          | 2026-10-26 | Yes       |
-| RHOAI Platform / Operator    | TBD          | 2026-10-26 | Yes       |
-| Product Security             | TBD          | 2026-10-26 | Yes       |
-| QE / Release Engineering     | TBD          | 2026-10-26 | Yes       |
+| Group                        | Key Contacts        | Date       | Impacted? |
+|------------------------------|---------------------|------------|-----------|
+| Distributed Workloads / TaaS | Umberto Manganiello | 2026-10-26 | Yes       |
+| RHOAI Platform / Operator    | Lindani LD Phiri    | 2026-12-10 | Yes       |
+| Product Security             | TBD                 | 2026-10-26 | Yes       |
+| QE / Release Engineering     | TBD                 | 2026-10-26 | Yes       |
 
 ## References
 
@@ -540,6 +540,8 @@ rank-specific contract would require the training runtime to identify or funnel 
 
 ## Reviews
 
-| Reviewed by | Date | Notes                                    |
-|-------------|------|------------------------------------------|
-| TBD         | TBD  | Pending architecture and platform review |
+| Reviewed by       | Date       | Notes                       |
+|-------------------|------------|-----------------------------|
+| Ana Biazetti      | 2026-12-10 | Approved                    |
+| Lukasz Cmielowski | 2026-12-11 | Approved                    |
+| Lindani LD Phiri  | 2026-12-16 | Approved the final revision |
