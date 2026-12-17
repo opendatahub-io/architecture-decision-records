@@ -59,7 +59,7 @@ The `user:` qualifier in the key makes the namespace extensible for future scopi
 | `tenant` | Every user in the tenant gets their own individual counter |
 | `organization` | Every user in that organization gets their own counter |
 | `group` | Every user in that group gets their own counter |
-| `subscription` | Every user requesting through that subscription gets their own counter; the subscription is the eligibility predicate, not the counter owner |
+| `subscription` | Every user requesting through that subscription gets their own counter |
 | `user` | Each named user gets their own counter. When the policy lists a single user subject this is effectively a no-op (the balance is already per-user). When the policy lists multiple user subjects that would otherwise share one balance, per-user allocation gives each their own individual cap |
 
 Per-user allocation is most naturally used at the group or organization level, where a budget gives each member their own individual cap. Using it at the tenant level is possible but means every user in the tenant gets an independent balance — which may be the desired behavior for flat per-user quotas. When a tenant-level per-user policy and a group-level per-user policy both apply to the same user (with different budgets), the most-restrictive-wins rule applies across all applicable balances. A subscription subject behaves the same way: under `allocation: "user"` it selects eligible requests, and each user's counter is independent.
@@ -80,7 +80,7 @@ Per-user allocation is most naturally used at the group or organization level, w
 ai-metering:{tenant}:admit:subscription:{name}:{resource_hash}
 ```
 
-The crate reads that flag when the identity carries a subscription and folds it most restrictively with the user, group, organization, and tenant flags. An absent flag contributes nothing. Under `allocation: "user"`, the subscription is an eligibility predicate and only the per-user flag is written, exactly as for the other subject kinds.
+The crate reads that flag when the identity carries a subscription and folds it most restrictively with the user, group, organization, and tenant flags. An absent flag contributes nothing. Under `allocation: "user"`, the same per-user flag behavior applies as for the other subject kinds.
 
 **Example.** Two shared group budgets charge twice for Alice's single call; one shared subscription budget charges once:
 
