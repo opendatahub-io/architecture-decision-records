@@ -67,7 +67,7 @@ Per-user allocation is most naturally used at the group or organization level, w
 
 The Account and Renew operations from the parent ADR are extended:
 
-- **Account (Metering Service, per event):** `DECRBY {tenant}:balance:{budget_id} <actual_bu_cost>` (shared allocation) or `DECRBY {tenant}:balance:{budget_id}:user:{user} <actual_bu_cost>` (per-user allocation) followed by `SET` on the flags that changed. The balance may go negative (overage).
+- **Account (Metering Service, per event):** `DECRBY {tenant}:balance:{budget_id} <actual_bu_cost>` (shared allocation) or `DECRBY {tenant}:balance:{budget_id}:user:{user} <actual_bu_cost>` (per-user allocation) followed by `SET` on the flags that changed. The balance may go negative (overage). For per-user allocation, the Metering Service initializes a new user's balance key to the budget limit before the first decrement (e.g., `SET NX {tenant}:balance:{budget_id}:user:{user} <limit>` followed by `DECRBY`, or an equivalent atomic operation). This ensures the first charge decrements from the limit, not from zero.
 - **Renew (Metering Service, per period):** `SET {tenant}:balance:{budget_id} <new_balance>` — set balance to `limit`, or to `limit - previous_overage` when `deduct_overage` is enabled on the policy. For per-user allocation, each user's key is renewed individually by rebuilding from the ledger.
 
 ### Redis Key Pattern (new)
