@@ -57,7 +57,7 @@ The `user:` qualifier in the key makes the namespace extensible for future scopi
 | `tenant` | Every user in the tenant gets their own individual counter |
 | `organization` | Every user in that organization gets their own counter |
 | `group` | Every user in that group gets their own counter |
-| `user` | No-op — a user-level subject already targets exactly one user, so the balance is inherently per-user regardless of the allocation setting |
+| `user` | Each named user gets their own counter. When the policy lists a single user subject this is effectively a no-op (the balance is already per-user). When the policy lists multiple user subjects that would otherwise share one balance, per-user allocation gives each their own individual cap |
 
 Per-user allocation is most naturally used at the group or organization level, where a budget gives each member their own individual cap. Using it at the tenant level is possible but means every user in the tenant gets an independent balance — which may be the desired behavior for flat per-user quotas. When a tenant-level per-user policy and a group-level per-user policy both apply to the same user (with different budgets), the most-restrictive-wins rule applies across all applicable balances.
 
