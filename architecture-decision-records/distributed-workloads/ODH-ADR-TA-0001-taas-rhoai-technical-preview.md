@@ -252,8 +252,11 @@ drop an explicitly requested queue or bypass platform admission policy.
 After Kubernetes accepts the RayJob, return `202 Accepted` without waiting for Kueue admission. A RayJob suspended by
 Kueue is reported as `PENDING`; quota and other admission delays are asynchronous and do not delay the POST.
 
-The request requires `name`, `model`, `dataset`, and `algorithm`. The current DP page describes optional resource
-topology, backend, and output settings. An omitted output is ephemeral, and a supplied output requires `destination_uri`.
+The request requires `name`, `model`, `dataset`, `algorithm`, and `output`. Resource topology and backend settings
+remain optional. Output is persistent: `destination_uri` references an existing S3 connection or PVC in the target
+project (`hf://` is not a valid output scheme), and saved output remains after job cleanup. Ephemeral output is not
+supported because it is lost when the training cluster is cleaned up; submissions without a valid output are rejected
+with `422`.
 The DP Ray job name constraint is DNS-1035-compatible and at most 47 characters. Keep the stable JSON error format and
 DP status distinctions (`400`, `401`, `403`, `404`, `409`, `410`, `415`, `422`, and `501`).
 
@@ -472,8 +475,8 @@ rank-specific contract would require the training runtime to identify or funnel 
 - [TaaS DP Architecture (Confluence)](https://redhat.atlassian.net/wiki/spaces/RHODS/pages/471990958/TaaS+DP+Architecture) —
   source for the DP endpoint paths, caller-authorized RayJob operations, response semantics, and logging contract.
   Retrieved October 26, 2026; the page remains an architecture review draft with reviewer sign-off pending.
-- [TaaS API OpenAPI contract (main branch)](https://github.com/opendatahub-io/training-service/blob/main/docs/api/openapi.yaml) —
-  current API schema and operation contract.
+- [TaaS API OpenAPI contract](https://github.com/opendatahub-io/training-service/blob/main/docs/api/openapi.yaml) —
+  API schema and operation contract, pinned to revision `7fd4821`.
 - [RHAIRFE-3751 — Training API: Predictive Training with Custom Functions](https://redhat.atlassian.net/browse/RHAIRFE-3751) —
   requests custom training functions or packaged code alongside predefined algorithms; supported frameworks and runtime
   configurations are to be agreed during refinement.
