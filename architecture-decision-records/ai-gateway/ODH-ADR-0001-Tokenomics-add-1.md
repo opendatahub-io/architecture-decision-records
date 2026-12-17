@@ -61,6 +61,8 @@ The `user:` qualifier in the key makes the namespace extensible for future scopi
 
 Per-user allocation is most naturally used at the group or organization level, where a budget gives each member their own individual cap. Using it at the tenant level is possible but means every user in the tenant gets an independent balance — which may be the desired behavior for flat per-user quotas. When a tenant-level per-user policy and a group-level per-user policy both apply to the same user (with different budgets), the most-restrictive-wins rule applies across all applicable balances.
 
+**Prerequisite: user identity collection.** Per-user allocation requires user identity collection to be enabled. The per-user balance keys, flag writes, and ledger rebuild all depend on the user field being present in usage events. The Metering Service must reject a BudgetPolicy with `options.allocation = "user"` when user identity collection is disabled for the tenant.
+
 ### Redis Operations (amended)
 
 The Account and Renew operations from the parent ADR are extended:
