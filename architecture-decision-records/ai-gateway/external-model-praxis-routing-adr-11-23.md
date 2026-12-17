@@ -184,6 +184,20 @@ Credential injection itself is a dependency on Praxis: the tenant proxy must mou
 
 Providers that authenticate with a static API key are covered by the Secret-backed credential filter and need none of the three. A provider whose credential strategy PPE cannot yet express — SigV4, or a cloud token — blocks its tenant's cut-over the same way the egress gap blocks SE/DR removal: the tenant keeps the ExtProc path until the matching capability lands, so the praxis-ai auth filters retire per auth scheme, not all at once.
 
+## Changes in ai-gateway-controller
+
+This table lists only the changes that differ for external models. The KServe companion ADR already covers the shared parts: removing the per-model HTTPRoute, the forwarding route from the tenant Gateway to the `Proxy`, the tenant cut-over annotation, the `AITenant` gate, and writing routing entries and upstream clusters into the tenant `Proxy`.
+
+| Change | Today | Size |
+| :---- | :---- | :---- |
+| Publish resolved routing facts (providers, weights, paths, credential references, validation) on `ExternalModel` status for `MaaSModelRef` and other consumers. | Publishes the ExtProc overlay; other consumers read the route. | Medium / New |
+| Reject a KServe model and an `ExternalModel` that claim the same client-facing model ID. | No single writer owns the check. | New |
+| Redefine Ready: the entry is written after providers and credentials resolve, and Ready is set once the entry is applied at the current routing revision; no HTTPRoute condition. | Ready ≈ networking resources created; `status.httpRouteName` set. | Small |
+| Retire or replace `status.httpRouteName` (MaaS reads it today to find the route; after cut-over it has no source). | CRD documents it for consumers; route naming is hardcoded on the MaaS side. | Small, API change |
+| Publish only credential references; keep each binding's credential strategy and header via distinct rendered references when bindings share a Secret key but inject it differently. | ExtProc file projection + `credential_inject`. | Medium |
+| Preserve weighted multi-provider selection in Praxis routing, and carry the selected binding's target model, API format and path to the request adapter. | Weights on `ExternalProviderRef`; ExtProc `intelligent_route` + header reselection. | Medium — weighted selection on static candidates is not available in Praxis today (see Open Questions) |
+| **Later:** stop creating Service / ServiceEntry / DestinationRule once Praxis TLS/SNI/CA/egress is real. | `applyTransport` owns the external HTTPS hop. | Medium — blocked on Praxis (see "Requirement: Praxis owns TLS / SNI / CA / egress") |
+
 ## Open Questions
 
 - **Shape of the `ExternalModel` status contract.** `ai-gateway-controller` is the sole Proxy writer (decided — see "Proxy ownership"); what remains open is the exact status fields for resolved routing facts, the form of the routing revision / content identity, and what `MaaSModelRef` reads from them. Decided for the failed-validation case: Ready clears for the invalid revision; the last applied revision keeps serving until a valid successor is applied or the entry is removed — status must not imply the invalid revision is Ready from an older apply alone.
