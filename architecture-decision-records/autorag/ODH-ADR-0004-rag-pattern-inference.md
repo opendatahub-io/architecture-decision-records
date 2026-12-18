@@ -17,7 +17,7 @@ Define the portable RAG-pattern artifact that connects optimization, full-corpus
 
 ## Why
 
-Optimization produces settings for a benchmark corpus, while a deployable RAG application needs to index the full corpus and use the selected settings at inference time. A versioned pattern artifact keeps those stages aligned without preserving a request-body template that would quickly become stale.
+Optimization produces settings for a benchmark corpus, while a deployable RAG application needs to index the full corpus and use the selected settings at inference time. Built-in templates preserve the settings for both stages. Custom RAG preserves the optimized request for replay against an existing endpoint.
 
 ## Goals
 
@@ -38,13 +38,14 @@ Optimization produces settings for a benchmark corpus, while a deployable RAG ap
 ```mermaid
 flowchart LR
     A[Optimize benchmark corpus] --> B[pattern.json]
-    B --> C[Build full-corpus index]
-    B --> D[Retrieve and generate]
+    B -->|Built-in| C[Build full-corpus index]
+    B -->|Built-in| D[Retrieve and generate]
+    B -->|Custom RAG| F[Call existing endpoint]
     A --> E[evaluation_results.json]
     E --> B
 ```
 
-The selected pattern is the source of truth for the settings consumed by both indexing and inference. Generated helpers may make those settings easier to use, but do not replace the pattern artifact.
+The selected pattern supplies the settings for inference and, for built-in templates, indexing. Generated helpers may make those settings easier to use, but do not replace the pattern artifact.
 
 ## Pattern artifacts
 
@@ -57,12 +58,13 @@ The selected pattern is the source of truth for the settings consumed by both in
 
 ## pattern.json
 
-`pattern.json` is the stable envelope. The schema below shows the contract shared by supported templates; template-specific fields are defined by their template.
+`pattern.json` is the stable envelope. The tree shows the available fields across templates. Built-in templates use the store and pipeline settings. `settings` captures the optimized configuration. `inference.runtime_spec` describes how to use it during inference.
 
 ```text
 pattern.json
 ├── name, template_id, iteration, max_combinations, duration_seconds
 ├── settings
+│   ├── request (Custom RAG only)
 │   ├── store_binding (provider_type, collection_name)
 │   ├── chunking (method, chunk_size, chunk_overlap, include_metadata)
 │   ├── embedding (model_id, embedding_params)
@@ -72,10 +74,10 @@ pattern.json
 │   │              hybrid: ranker_strategy, ranker_k, ranker_alpha;
 │   │              graph: profile-specific controls)
 │   └── generation (model_id, sampling, prompts, language)
-├── indexing
+├── indexing (built-in only)
 │   └── pipeline_spec (pipeline_name, parameters, overrides_allowed)
 ├── inference
-│   └── runtime_spec (framework, protocol, image, connections, config_map)
+│   └── runtime_spec (protocol, connections, template-specific fields below)
 └── evaluation
     └── metrics[] (evaluator, name, description, scores, optimization_metric)
 ```
@@ -83,16 +85,28 @@ pattern.json
 | Section | Responsibility |
 | --- | --- |
 | `identity` | Pattern name, `template_id`, optimization iteration, and provenance. |
-| `settings` | The selected store, chunking, embedding, retrieval, generation, and template-specific settings. |
-| `indexing` | The managed indexing workflow and its pattern-derived, non-secret inputs. |
-| `inference` | Runtime requirements, connection references, and the ConfigMap inputs for retrieve-and-generate consumers. |
+| `settings` | Built-in RAG settings or the optimized request for Custom RAG. |
+| `indexing` | Managed indexing workflow and inputs for built-in templates only. |
+| `inference` | Protocol, Connection references, and template-specific runtime settings. |
 | `evaluation` | Aggregate metric values and references to detailed evaluation output. |
 
-`template_id` is required by the Dashboard, indexing, and serving. Its supported values and profile semantics are defined in [ODH-ADR-0003](ODH-ADR-0003-rag-templates.md).
+Consumers use `template_id` to distinguish [built-in templates](ODH-ADR-0003-rag-templates.md) from [Custom RAG](ODH-ADR-0007-custom-rag-templates.md#artifacts-and-inference). Both use `inference.runtime_spec`. Its presence alone does not indicate that a pattern can be deployed.
 
-`settings` is the common source for both downstream stages: indexing uses the selected store, chunking, embedding, and extraction settings; inference uses the selected store, retrieval, and generation settings. The originating optimization run's `preset` is copied into `indexing.pipeline_spec.parameters` so full-corpus indexing uses the same preset-defined extraction behavior. Any consumer override must be explicitly permitted by the template, non-secret, and recorded with the request. `pattern.json` may contain connection references, but never connection material.
+| Field in `inference.runtime_spec` | Built-in templates | `custom_rag` |
+| --- | --- | --- |
+| `protocol` | `responses` | `responses` or `http_json` |
+| `connections` | Required model and database references | Required `endpoint_secret_name` |
+| `framework`, `image`, `config_map` | Required | Omitted |
+| `name` | Omitted | Optional endpoint display name |
+| `mapping` | Omitted | Required for `http_json`, omitted for `responses` |
 
-`inference.runtime_spec.config_map` declares the key under the ConfigMap's `data` and the fields from `pattern.json` that supply its contents. `pattern_fields` uses dot-separated paths relative to the root of `pattern.json`. It includes the template ID, selected serving settings, and `inference.runtime_spec.connections`. The deployment includes template-specific settings such as `settings.agentic` when present. Connection fields carry Secret names. Credentials stay in Kubernetes Secrets. [Example ODH deployment](https://github.com/opendatahub-io/pipelines-components/blob/main/pipelines/training/autorag/documents_rag_optimization_pipeline/inference/README.md#1-configuration)
+For `custom_rag`, the client sends `settings.request` to the existing endpoint after inserting the question. For `http_json`, `inference.runtime_spec.mapping` defines where to insert the question and how to extract the answer and optional passages. For `responses`, the [protocol rules](ODH-ADR-0007-custom-rag-templates.md#endpoint-protocols) define those locations.
+
+### Built-in indexing and deployment
+
+For built-in templates, indexing and inference share `settings`. The originating optimization run's `preset` is copied into `indexing.pipeline_spec.parameters` so full-corpus indexing uses the same preset-defined extraction behavior. Any consumer override must be explicitly permitted by the template, non-secret, and recorded with the request. `pattern.json` may contain connection references, but never connection material.
+
+`inference.runtime_spec.config_map` declares the key under the ConfigMap's `data` and the fields from `pattern.json` that supply its contents. `pattern_fields` uses dot-separated paths relative to the root of `pattern.json`. It includes the template ID, selected serving settings, and `inference.runtime_spec.connections`. The deployment includes template-specific settings such as `settings.agentic` when present. The ConfigMap entry contains a JSON subset of `pattern.json` that preserves the original field names and nesting for every included path. The inference image reads this structure directly. Connection fields carry Secret names. Credentials stay in Kubernetes Secrets. [Example ODH ConfigMap mount](https://github.com/opendatahub-io/pipelines-components/blob/main/pipelines/training/autorag/documents_rag_optimization_pipeline/inference/agent-template.yaml)
 
 ### Proposed model connections
 
@@ -233,7 +247,7 @@ The Dashboard and generated helpers initialize a deployment from the selected pa
 
 ### Deployment and consumption options
 
-AutoRAG provides the following supported ways to consume a selected pattern. Each is derived from the same `pattern.json` contract and resolves its connection references in the target environment.
+AutoRAG provides the following options for built-in patterns. Each is derived from the same `pattern.json` contract and resolves its connection references in the target environment.
 
 | Option | Audience | Purpose |
 | --- | --- | --- |

@@ -75,6 +75,8 @@ Each pattern subdirectory contains **`evaluation_results.json`**: one row per be
 | `answer_contexts[]` | Retrieved chunks: `text`, `document_key` (full object key / path, not a filename) |
 | `metrics[]` | Per-metric evaluator results for this row: `name`, `evaluator`, and a score when available. `name` + `evaluator` match `evaluation.metrics[]` in `pattern.json` |
 
+For [Custom RAG](./ODH-ADR-0007-custom-rag-templates.md#evaluation), `answer_contexts[].document_key` is optional. A retrieved passage can contain just `text`. Omit `correct_answers` when the benchmark supplies no references.
+
 Ground-truth document keys remain in the benchmark input ([ODH-ADR-0002](./ODH-ADR-0002-experiment-settings.md#benchmark-json)). Pattern and leaderboard source labels use the same full object path, so equal basenames remain distinct. KFP `evaluation_results.json` is the source of truth for row-level scores and retrieved context.
 
 ## Related

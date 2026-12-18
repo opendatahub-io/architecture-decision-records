@@ -105,7 +105,9 @@ Empty list is invalid at run time: at least one key or prefix is required.
 | `correct_answers` | `list[str]` | Ground-truth answers |
 | `correct_answer_document_keys` | `list[str]` | Object keys of the documents the answers were drawn from |
 
-Each `correct_answer_document_keys` value is a full object key (path), unique across the union of selected corpus locations: the same basename under two prefixes is two keys. Pipeline validation **fails** if `correct_answer_document_keys` is missing, empty, or any key does not match an ingested object.
+Each `correct_answer_document_keys` value is a full object key (path), unique across the union of selected corpus locations: the same basename under two prefixes is two keys. For the documents pipeline, validation **fails** if `correct_answer_document_keys` is missing, empty, or any key does not match an ingested object.
+
+[Custom RAG](./ODH-ADR-0007-custom-rag-templates.md#custom-rag-benchmark-data) accepts benchmarks without document keys and skips corpus validation.
 
 ```json
 [
