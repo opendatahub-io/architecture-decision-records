@@ -255,8 +255,9 @@ Kueue is reported as `PENDING`; quota and other admission delays are asynchronou
 The request requires `name`, `model`, `dataset`, `algorithm`, and `output`. Resource topology and backend settings
 remain optional. Output is persistent: `destination_uri` references an existing S3 connection or PVC in the target
 project (`hf://` is not a valid output scheme), and saved output remains after job cleanup. Ephemeral output is not
-supported because it is lost when the training cluster is cleaned up; submissions without a valid output are rejected
-with `422`.
+supported because it is lost when the training cluster is cleaned up. A missing or malformed `output` is rejected
+with `422`; a well-formed `destination_uri` that names a PVC or Connection missing from the target project returns
+`404`.
 The DP Ray job name constraint is DNS-1035-compatible and at most 47 characters. Keep the stable JSON error format and
 DP status distinctions (`400`, `401`, `403`, `404`, `409`, `410`, `415`, `422`, and `501`).
 
