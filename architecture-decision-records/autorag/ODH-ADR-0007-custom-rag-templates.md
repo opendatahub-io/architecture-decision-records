@@ -156,10 +156,10 @@ Both protocols use `template_id: "custom_rag"` in [`pattern.json`](./ODH-ADR-000
 | Field | Value |
 | --- | --- |
 | `settings.request` | Request after applying the candidate overrides. For `responses`, save it before injecting `input`, `stream`, and `store`. For `http_json`, retain the question placeholder. |
-| `settings.mapping` | Required for `http_json`. Copy `endpoint_config.mapping` unchanged. Omit for `responses`. |
 | `inference.runtime_spec.protocol` | Protocol from `endpoint_config.protocol`. |
 | `inference.runtime_spec.name` | Optional display name from `endpoint_config.name`. |
 | `inference.runtime_spec.connections.endpoint_secret_name` | Reference to the HTTP Endpoint Connection supplied through `endpoint_secret_name`. |
+| `inference.runtime_spec.mapping` | Required for `http_json`. Copy `endpoint_config.mapping` unchanged. Omit for `responses`. |
 
 Replay resolves the Connection and applies the [protocol rules](#endpoint-protocols) to the saved request with a new question. The endpoint and its data can change independently. See the [pattern examples](#pattern-examples).
 
@@ -389,14 +389,6 @@ Each `pattern.json` below represents the second candidate in its respective swee
         "top_k": 10,
         "alpha": 0.3
       }
-    },
-    "mapping": {
-      "question": "/query",
-      "answer": "/result/answer",
-      "contexts": {
-        "path": "/result/passages",
-        "text": "/text"
-      }
     }
   },
   "inference": {
@@ -405,6 +397,14 @@ Each `pattern.json` below represents the second candidate in its respective swee
       "name": "support_search",
       "connections": {
         "endpoint_secret_name": "support-endpoint"
+      },
+      "mapping": {
+        "question": "/query",
+        "answer": "/result/answer",
+        "contexts": {
+          "path": "/result/passages",
+          "text": "/text"
+        }
       }
     }
   },

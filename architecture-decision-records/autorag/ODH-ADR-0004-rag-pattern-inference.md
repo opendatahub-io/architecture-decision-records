@@ -58,14 +58,13 @@ The selected pattern supplies the settings for inference and, for built-in templ
 
 ## pattern.json
 
-`pattern.json` is the stable envelope. The tree shows the available fields across templates. Built-in templates use the store and pipeline settings. Custom RAG uses `settings.request` for both protocols and requires `settings.mapping` only for `http_json`.
+`pattern.json` is the stable envelope. The tree shows the available fields across templates. Built-in templates use the store and pipeline settings. `settings` captures the optimized configuration. `inference.runtime_spec` describes how to use it during inference.
 
 ```text
 pattern.json
 ├── name, template_id, iteration, max_combinations, duration_seconds
 ├── settings
 │   ├── request (Custom RAG only)
-│   ├── mapping (Custom RAG with http_json only)
 │   ├── store_binding (provider_type, collection_name)
 │   ├── chunking (method, chunk_size, chunk_overlap, include_metadata)
 │   ├── embedding (model_id, embedding_params)
@@ -86,7 +85,7 @@ pattern.json
 | Section | Responsibility |
 | --- | --- |
 | `identity` | Pattern name, `template_id`, optimization iteration, and provenance. |
-| `settings` | Built-in RAG settings or the optimized request and applicable mapping for Custom RAG. |
+| `settings` | Built-in RAG settings or the optimized request for Custom RAG. |
 | `indexing` | Managed indexing workflow and inputs for built-in templates only. |
 | `inference` | Protocol, Connection references, and template-specific runtime settings. |
 | `evaluation` | Aggregate metric values and references to detailed evaluation output. |
@@ -99,8 +98,9 @@ Consumers use `template_id` to distinguish [built-in templates](ODH-ADR-0003-rag
 | `connections` | Required model and database references | Required `endpoint_secret_name` |
 | `framework`, `image`, `config_map` | Required | Omitted |
 | `name` | Omitted | Optional endpoint display name |
+| `mapping` | Omitted | Required for `http_json`, omitted for `responses` |
 
-For `custom_rag`, replay uses `settings.request` and the existing endpoint. For `http_json`, the client uses `settings.mapping` to insert the question and read the response. The [Custom RAG protocol rules](ODH-ADR-0007-custom-rag-templates.md#endpoint-protocols) define question insertion and answer extraction.
+For `custom_rag`, the client sends `settings.request` to the existing endpoint after inserting the question. For `http_json`, `inference.runtime_spec.mapping` defines where to insert the question and how to extract the answer and optional passages. For `responses`, the [protocol rules](ODH-ADR-0007-custom-rag-templates.md#endpoint-protocols) define those locations.
 
 ### Built-in indexing and deployment
 
