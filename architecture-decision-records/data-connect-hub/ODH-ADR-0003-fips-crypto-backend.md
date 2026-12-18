@@ -48,6 +48,7 @@ FIPS 140-3 validates cryptographic modules, not applications. Data Connect Hub t
 ## Non-Goals
 
 * Claiming that Data Connect Hub is a FIPS-validated cryptographic module.
+* Extending the FIPS-ready claim to bring-your-own-connector (BYOC) images. Customer-owned Flight service images are outside this ADR's boundary unless they are built and operated to independently satisfy the same provider, dependency, image, runtime, attestation, and host requirements.
 * Claiming that the Python SDK, PostgreSQL, `kube-rbac-proxy`, external data services, or the OpenShift platform are covered by this ADR. Those components require separate deployment-specific evidence.
 * Replacing the Go controller's crypto architecture. `dc-controller` is built with Go's `GOEXPERIMENT=strictfipsruntime`; its evidence path is separate.
 * Supporting QUIC or HTTP/3. Data Connect Hub uses HTTP/2 and HTTP/1.1.
@@ -67,7 +68,9 @@ tonic / Arrow Flight / actix-web
 
 The workspace configures `rustls` and `tokio-rustls` without a compiled-in crypto backend. `rustls-ossl` supplies the process-default rustls provider. SQLx uses a pinned fork with PostgreSQL password authentication omitted; other client TLS paths use `native-tls`. Neo4j uses the published `neo4rs` 0.8.1 dependency with its default Ring backend disabled, so Bolt TLS resolves the process-default rustls provider.
 
-`rustls-ossl` 0.0.2 and `ossl` 1.5.4 are pinned to upstream Git commit `92f3562f24c7fdf0de3d37969c6c7c5ba7aa9619`. That commit contains fixes needed with RHEL's newer `libcrypto` and frozen 3.0.7 FIPS provider: configured context RNG use, provider-capability signature selection, TLS KDF FIPS reporting, FIPS exclusion of ChaCha20, provider failure propagation, uncompressed EC key shares, and context-aware signature verification FIPS status.
+`rustls-ossl` 0.0.2 and `ossl` 1.5.5 are pinned to upstream Git commit `92f3562f24c7fdf0de3d37969c6c7c5ba7aa9619`, whose source tree SHA is `424fcaf5a20d78ca2e5cd12821730283c71ba834`. That commit contains fixes needed with RHEL's newer `libcrypto` and frozen 3.0.7 FIPS provider: configured context RNG use, provider-capability signature selection, TLS KDF FIPS reporting, FIPS exclusion of ChaCha20, provider failure propagation, uncompressed EC key shares, and context-aware signature verification FIPS status.
+
+Because these dependencies come from a Git source rather than a crates.io tarball, `Cargo.lock` records the immutable commit instead of a registry checksum. Release evidence must verify the exact source commit and tree SHA, record a review of the `ossl` FFI boundary, and treat the provider-routing negative tests and module-identity evidence as mandatory release gates.
 
 ### Explicit FIPS provider activation
 
@@ -84,7 +87,7 @@ The configuration:
 * sets `default_properties = "fips=yes"`;
 * requires TLS 1.2 or newer;
 * restricts cipher suites to FIPS-compatible AES-GCM choices;
-* restricts key exchange to NIST P-256, P-384, and P-521;
+* restricts key exchange to exactly NIST P-256 (`secp256r1`), P-384 (`secp384r1`), and P-521 (`secp521r1`); X25519 and post-quantum hybrid groups are excluded;
 * enables the RHEL module's TLS 1.2 Extended Master Secret check.
 
 The `base` provider supplies only encoders and decoders that the FIPS provider deliberately omits. The OpenSSL `default` provider is omitted because it would allow `fips=no` algorithm fetches to succeed.
@@ -93,7 +96,7 @@ The `base` provider supplies only encoders and decoders that the FIPS provider d
 
 Both services call `fips_utils::install_crypto_provider()` before accepting traffic. The implementation loads the configured OpenSSL context, obtains the `rustls-ossl` provider, replaces its key-exchange groups with the supported NIST groups, and rejects an incomplete algorithm set.
 
-It then installs the provider as the process default and verifies:
+It installs the provider as the process default, fails closed if another provider is already installed, and verifies:
 
 * FIPS status of the private `rustls-ossl` OpenSSL context;
 * FIPS status of the OpenSSL default context used by `native-tls`;
@@ -101,9 +104,13 @@ It then installs the provider as the process default and verifies:
 
 The configuration-level probe includes Extended Master Secret, which the provider-level flag does not cover. When `DCH_REQUIRE_FIPS=1` and any required check is false, the service refuses to start.
 
+The installation result is also a provider-identity control. `CryptoProvider::install_default()` receives the constructed `rustls-ossl` provider and refuses to replace an existing default. A service may construct TLS configuration only after that call succeeds, so successful startup proves that the process default is the intended provider rather than merely that a previously installed provider reports FIPS.
+
+These startup checks are process-level provider and protocol gates, not proof of a validated cryptographic module. `ServerConfig::fips()`, `ClientConfig::fips()`, and the OpenSSL FIPS-status queries do not establish CMVP certificate identity, module version, or package integrity. Those properties are established by the tested RHEL image and release evidence.
+
 ### Connector set
 
-The production image retains all built-in connectors:
+The supported production image retains all built-in connectors:
 
 | Connector | FIPS-mode behavior |
 | --- | --- |
@@ -124,15 +131,17 @@ Implemented controls include:
 * `cargo deny check` bans direct use of non-OpenSSL and pure-Rust crypto implementations and fails new dependent paths.
 * The Elasticsearch FIPS build uses `cargo tree` to reject `ring` and `aws-lc-rs` in that connector's production dependency graph; release evidence repeats equivalent graph checks for every service and connector.
 * `cargo test -p fips-utils` covers environment parsing, both OpenSSL context checks, SHA-256, HMAC-SHA-256, and NIST key exchange.
-* `make test-fips-negative-rest` and `make test-fips-negative-flight` start release binaries with only OpenSSL's algorithm-free `base` provider; startup must fail even when `DCH_REQUIRE_FIPS=0`.
+* `make test-fips-negative-rest` and `make test-fips-negative-flight` start release binaries with only OpenSSL's `base` provider active; startup must fail even when `DCH_REQUIRE_FIPS=0`.
 * `make test-fips-policy-rest` and `make test-fips-policy-flight` verify the configured cipher and key-exchange policy.
 * Container variants run the same tests against the shipped UBI images.
 * `make verify-fips-cluster` independently verifies `/proc/sys/crypto/fips_enabled` on the node, then verifies strict startup, every FIPS status flag, and REST/Flight health on the exact cluster deployment.
-* Release evidence must also record image digests, package versions, the FIPS provider module version and active CMVP certificate, dynamic linkage, logs, and live TLS 1.2/1.3 negotiation using approved AES-GCM suites and NIST curves.
+* Release evidence must also verify and record image digests and integrity, exact OpenSSL package versions, the FIPS provider module version and active CMVP certificate, dynamic linkage, logs, and live TLS 1.2/1.3 negotiation using approved AES-GCM suites and exactly one of P-256, P-384, or P-521.
 
-The negative test proves routing: cryptography correctly sent through the provider layer cannot obtain an algorithm from the base-only configuration. Functional success under that configuration would demonstrate that an operation bypassed OpenSSL and must be treated as a defect.
+The negative startup test verifies only that provider initialization and the operations reached during startup fail under the base-only configuration. It does not establish routing for primitives first invoked after startup. The FIPS release gate must therefore also run direct negative tests with only the `base` provider active for every supported provider-backed primitive and each allowed key-exchange group. A correctly routed digest, MAC, cipher, key exchange, or signature operation must fail; the service-level startup and TLS suites remain separate integration checks.
 
-Upstream SQLx uses MD5 for PostgreSQL password authentication. The FIPS fork gates that path, and its `md-5` dependency, behind the non-default `postgres-password-auth` feature. Data Connect Hub enables the PostgreSQL driver with default features disabled and does not enable password authentication, so `md-5` is absent from the production dependency graph.
+The base-only configuration makes these tests meaningful: `base` supplies asymmetric-key encoders and decoders but no cryptographic primitives, so a digest, MAC, cipher, key exchange, or signature correctly sent through the provider layer cannot obtain an algorithm. A primitive succeeding under that configuration would demonstrate that it bypassed OpenSSL and must be treated as a defect. A handshake-level test alone cannot identify which primitive bypassed the provider, which is why direct primitive tests are required.
+
+Upstream SQLx uses MD5 for PostgreSQL password authentication. The FIPS fork gates that path and its associated RustCrypto dependencies — including `base64`, `hmac`, `md-5`, `rand`, `sha2`, and `stringprep` — behind the optional `postgres-password-auth` feature, which the fork enables by default. It gates `hkdf` and `sha2` for advisory-lock hashing behind the optional `advisory-lock-hashing` feature, also enabled by default. Data Connect Hub enables the PostgreSQL driver with default features disabled and enables neither feature, so the resolved `sqlx-postgres` dependency list omits these crates; password authentication, including SCRAM, is rejected before connection.
 
 ## Alternatives
 
@@ -162,7 +171,7 @@ Move all TLS to an ingress, sidecar, or mesh.
 
 ## Security and Privacy Considerations
 
-* Permitted wording is conditional and operational: the tested images are FIPS-ready on a FIPS-enabled RHEL/OpenShift host because their supported cryptography uses the RHEL OpenSSL FIPS provider. Data Connect Hub must not be called "FIPS validated", "FIPS compliant", or "FIPS enabled".
+* Permitted wording is conditional and operational: the tested images are FIPS-ready on a FIPS-enabled RHEL/OpenShift host because their supported cryptography uses the RHEL OpenSSL FIPS provider. Data Connect Hub must not be called "FIPS validated", "FIPS compliant", or "FIPS enabled". This is a Data Connect Hub wording policy; "FIPS validated" is reserved for modules listed in the NIST CMVP, and Data Connect Hub consumes a validated module rather than being one itself.
 * The claim applies to a specific image and host, not to every deployment configuration.
 * FIPS mode reduces the available algorithm set. External services that cannot negotiate an approved suite fail at connection time; this is intended.
 * The OpenSSL default provider is deliberately omitted. Its presence would undermine the `fips=yes` property query by permitting non-approved fetches.
