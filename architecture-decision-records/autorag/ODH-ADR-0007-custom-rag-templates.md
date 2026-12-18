@@ -77,7 +77,7 @@ For `responses`, the only required fields in `endpoint_config` are `protocol` an
 | `name` | Optional display name.                                      | Optional display name. |
 | `mapping` | Rejected.                                                   | Required. See [HTTP JSON](#http-json). |
 
-`endpoint_config.name` is an optional human-readable name for the configuration. It helps users distinguish configurations that share an endpoint, such as `hybrid_search` and `semantic_search`, when tracking and comparing experiments.
+`endpoint_config.name` is an optional human-readable name for the configuriation. It helps users distinguish configurations that share an endpoint, such as `hybrid_search` and `semantic_search`, when tracking and comparing experiments.
 
 For passage-based metrics with `responses`, configure `file_search` and include `file_search_call.results` in `request.include`. AutoRAG extracts the passages automatically.
 
@@ -152,6 +152,31 @@ Each entry in `answer_contexts` contains `text` and may include `document_key` w
 ## Artifacts and inference
 
 Both protocols use `template_id: "custom_rag"` in [`pattern.json`](./ODH-ADR-0004-rag-pattern-inference.md#patternjson). The shared `inference.runtime_spec` references an existing endpoint. Omit `indexing` and the deployment fields `framework`, `image`, and `config_map`.
+
+Candidate overrides change the request. The protocol, Connection reference, and any mapping stay fixed across the run. To replay a selected pattern, the client combines both parts of the artifact with a new question.
+
+```mermaid
+flowchart TD
+    R["endpoint_config.request"] --> C["Apply candidate overrides"]
+    S["search_space_config.candidate_sets"] --> C
+    subgraph pattern["pattern.json"]
+        Q["settings.request"]
+        T["inference.runtime_spec"]
+    end
+
+    C --> Q
+    P["endpoint_config<br/>protocol, name, mapping"] --> T
+    E["endpoint_secret_name"] --> T
+    Q --> A["Replay the selected pattern"]
+    T --> A
+    N["New question"] --> A
+    A --> D{"Protocol?"}
+    D -->|responses| B["Use standard input and output fields"]
+    D -->|http_json| M["Use runtime_spec.mapping"]
+    B --> H["Call the endpoint via the Connection"]
+    M --> H
+    H --> O["Answer and optional retrieved passages"]
+```
 
 | Field | Value |
 | --- | --- |
