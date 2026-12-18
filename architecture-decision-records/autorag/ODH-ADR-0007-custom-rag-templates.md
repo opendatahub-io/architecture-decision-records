@@ -77,6 +77,8 @@ For `responses`, the only required fields in `endpoint_config` are `protocol` an
 | `name` | Optional display name. | Optional display name. |
 | `mapping` | Rejected. | Required. See [HTTP JSON](#http-json). |
 
+`endpoint_config.name` is an optional human-readable name for the configuration. It helps users distinguish configurations that share an endpoint, such as `hybrid_search` and `semantic_search`, when tracking and comparing experiments.
+
 For passage-based metrics with `responses`, configure `file_search` and include `file_search_call.results` in `request.include`. AutoRAG extracts the passages automatically.
 
 All paths use [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901) syntax. AutoRAG builds the HTTP body from `request` after applying candidate settings and inserting the question. It records the selected protocol in `inference.runtime_spec.protocol`.
