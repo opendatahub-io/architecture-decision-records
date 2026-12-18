@@ -70,12 +70,12 @@ Use the [ADR 0002 benchmark format](./ODH-ADR-0002-experiment-settings.md#benchm
 
 For `responses`, the only required fields in `endpoint_config` are `protocol` and `request`. AutoRAG uses the [Responses API](#responses-api) to insert the question and extract the answer. For `http_json`, supply a `mapping` object that identifies the question, answer, and optional retrieved passages.
 
-| Field in `endpoint_config` | `responses` | `http_json` |
-| --- | --- | --- |
-| `protocol` | Required. Set to `responses`. | Required. Set to `http_json`. |
-| `request` | Required. JSON object with standard Responses API settings. AutoRAG supplies `input`. | Required. JSON object with a string placeholder for the question. |
-| `name` | Optional display name. | Optional display name. |
-| `mapping` | Rejected. | Required. See [HTTP JSON](#http-json). |
+| Field in `endpoint_config` | `responses`                                                 | `http_json` |
+| --- |-------------------------------------------------------------| --- |
+| `protocol` | Required. Set to `responses`.                               | Required. Set to `http_json`. |
+| `request` | Required. JSON object with standard Responses API settings. | Required. JSON object with a string placeholder for the question. |
+| `name` | Optional display name.                                      | Optional display name. |
+| `mapping` | Rejected.                                                   | Required. See [HTTP JSON](#http-json). |
 
 `endpoint_config.name` is an optional human-readable name for the configuration. It helps users distinguish configurations that share an endpoint, such as `hybrid_search` and `semantic_search`, when tracking and comparing experiments.
 
