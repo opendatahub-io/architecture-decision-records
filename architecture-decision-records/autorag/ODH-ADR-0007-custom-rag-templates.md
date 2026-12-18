@@ -22,6 +22,33 @@ Provide a dedicated KFP pipeline to evaluate and optimize a deployed RAG applica
 
 AutoRAG applies candidate settings, evaluates answers against a shared benchmark, ranks candidates, and records results in MLflow. The endpoint handles retrieval, tool execution, and generation.
 
+### Optimization and replay
+
+```mermaid
+flowchart TB
+    subgraph run[" "]
+        direction LR
+        inputs("<b>Experiment inputs</b><br/><br/><b>Endpoint</b><br/>Connection and request<br/><br/><b>Protocol</b><br/>responses or http_json<br/><br/><b>Candidate sets</b><br/>Grouped values or ranges<br/><br/><b>Benchmark</b><br/>Questions and objective")
+        pipeline("<b>AutoRAG pipeline</b><br/><br/><b>1 · Apply settings</b><br/>One candidate at a time<br/><br/><b>2 · Call the endpoint</b><br/>Once per question<br/><br/><b>3 · Score answers</b><br/>Unitxt or Ragas<br/><br/><b>4 · Rank candidates</b><br/>By the selected metric")
+        app("<b>Existing RAG app</b><br/><br/><b>Receive</b><br/>Question and settings<br/><br/><b>Retrieve</b><br/>Existing index and tools<br/><br/><b>Generate</b><br/>Deployed model<br/><br/><b>Return</b><br/>Answer and any passages")
+        inputs --> pipeline
+        pipeline <-->|HTTPS| app
+    end
+    subgraph results[" "]
+        direction LR
+        history("<b>Compare results</b><br/>MLflow and<br/>evaluation_results.json") --> pattern("<b>Save pattern.json</b><br/>Optimized request and<br/>inference settings") --> replay("<b>Replay</b><br/>Ask a new question<br/>at the same endpoint")
+    end
+    run --> results
+    classDef paper fill:#ffffff,stroke:#bbcddd,color:#183550
+    classDef blue fill:#e4efff,stroke:#87aff2,color:#164588
+    classDef teal fill:#103d41,stroke:#103d41,color:#ffffff
+    class inputs,history paper
+    class pipeline,pattern blue
+    class app,replay teal
+    style run fill:#f5f8fc,stroke:#d9e3ef
+    style results fill:#f5f8fc,stroke:#d9e3ef
+```
+
 ## Why
 
 Teams with an existing RAG application want to measure how changing settings such as the retrieval limit or relevance threshold affects answer quality. They can run the same questions against each configuration without moving their corpus, rebuilding an index, or sharing application code. The winning settings can be reused against the same endpoint.
@@ -157,25 +184,19 @@ Candidate overrides change the request. The protocol, Connection reference, and 
 
 ```mermaid
 flowchart TD
-    R["endpoint_config.request"] --> C["Apply candidate overrides"]
-    S["search_space_config.candidate_sets"] --> C
-    subgraph pattern["pattern.json"]
-        Q["settings.request"]
-        T["inference.runtime_spec"]
-    end
-
-    C --> Q
-    P["endpoint_config<br/>protocol, name, mapping"] --> T
-    E["endpoint_secret_name"] --> T
-    Q --> A["Replay the selected pattern"]
-    T --> A
-    N["New question"] --> A
-    A --> D{"Protocol?"}
-    D -->|responses| B["Use standard input and output fields"]
-    D -->|http_json| M["Use runtime_spec.mapping"]
-    B --> H["Call the endpoint via the Connection"]
+    C("Request and<br/>candidate overrides") --> Q("<b>settings.request</b>")
+    E("Protocol, Connection<br/>and any mapping") --> T("<b>inference.runtime_spec</b>")
+    Q --> P("<b>Selected pattern.json</b><br/>Replay with a new question")
+    T --> P
+    P -->|responses| B("Use standard<br/>Responses fields")
+    P -->|http_json| M("Use the saved<br/>runtime_spec.mapping")
+    B --> H("<b>Existing RAG app</b><br/>Answer and any passages")
     M --> H
-    H --> O["Answer and optional retrieved passages"]
+    classDef paper fill:#ffffff,stroke:#bbcddd,color:#183550
+    classDef blue fill:#e4efff,stroke:#87aff2,color:#164588
+    class C,E,B,M paper
+    class Q,T,P blue
+    style H fill:#103d41,stroke:#103d41,color:#ffffff
 ```
 
 | Field | Value |
