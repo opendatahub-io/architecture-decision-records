@@ -36,7 +36,7 @@ The first version supports independent benchmark questions and a single final te
 | --- | --- |
 | `endpoint_secret_name` | Name of the Secret backing the authorized [HTTP Endpoint Connection](#http-endpoint-connection) for the RAG application or customer proxy. |
 | `endpoint_config` | Required. See [Endpoint configuration](#endpoint-configuration) for the fields each protocol requires. |
-| `search_space_config` | Provide at least one entry in `candidate_sets`. Use `candidate_sets: [{}]` to evaluate the supplied request once. |
+| `search_space_config` | Required. Define one or more [candidate sets](#candidate-sets) for either protocol. |
 | `test_data_secret_name`, `test_data_bucket_name`, `test_data_key` | Benchmark access and location. See [Custom RAG benchmark data](#custom-rag-benchmark-data). |
 | `eval_embedding_secret_name` | Optional Secret for the evaluation embedding model served through an OpenAI-compatible MaaS gateway or a directly hosted OpenAI-compatible endpoint. Omit it to skip metrics that require embeddings, such as Ragas answer relevancy. |
 | `eval_llm_secret_name` | Secret for the evaluation LLM served through an OpenAI-compatible MaaS gateway or a directly hosted OpenAI-compatible endpoint. Required for Ragas metrics. |
@@ -83,13 +83,38 @@ For passage-based metrics with `responses`, configure `file_search` and include 
 
 All paths use [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901) syntax. AutoRAG builds the HTTP body from `request` after applying candidate settings and inserting the question. It records the selected protocol in `inference.runtime_spec.protocol`.
 
-### Candidate selection
+### Candidate sets
 
-Each entry in `search_space_config.candidate_sets` maps JSON Pointers to replacement values. Apply each entry independently to `endpoint_config.request`. For example, `/hybrid_search_params/top_k` changes a nested retrieval limit. An empty map evaluates the request unchanged.
+`search_space_config.candidate_sets` is a list of groups. Each group maps JSON Pointers to fields in `endpoint_config.request`. AutoRAG combines values **within each group** and evaluates the resulting requests. Values from separate groups are never combined. Fields omitted from a group retain their original request values.
 
-Overrides must target existing strings, numbers, or booleans and preserve their JSON types. Keep the question, tool identities and destinations, permissions, data sources, filters, `tool_choice`, and `include` fixed. For `http_json` endpoints, the endpoint owner must enforce access restrictions on application-specific fields.
+| Value | Example | Effect |
+| --- | --- | --- |
+| Scalar | `500` | Fix the field at this value for the group. |
+| List | `[3, 5]` | Try each listed value. |
+| Numeric range | `{min: 10, max: 20, step: 5}` | Try 10, 15, and 20. |
 
-Evaluate distinct requests in first-seen order up to `optimization_max_rag_patterns`.
+Use `candidate_sets: [{}]` to evaluate the original request alone. To include it as a baseline in a sweep, add `{}` as the first group. A group containing only scalar overrides specifies one exact combination.
+
+For example, the following groups limit retrieval to three or five results when the output budget is 500 tokens.
+
+```yaml
+search_space_config:
+  candidate_sets:
+    - /max_output_tokens: 500
+      /tools/0/max_num_results: [3, 5]
+    - /max_output_tokens: [1000, 2000]
+      /tools/0/max_num_results: {min: 10, max: 20, step: 5}
+```
+
+The first group produces two requests and the second produces six. To evaluate all eight, set `optimization_max_rag_patterns` to at least 8.
+
+#### Expansion and validation
+
+* Process groups in list order. Within a group, sort pointers lexicographically and vary the last pointer fastest. Preserve the order of choices in each list.
+* Lists must contain at least one choice. Numeric ranges require `min <= max` and a positive `step`. Start at `min` and add `step` until the next value would exceed `max`.
+* Evaluate distinct requests in first-seen order up to `optimization_max_rag_patterns`. The baseline counts toward this limit. Overlapping groups consume only one evaluation per distinct request.
+* Each pointer must target an existing string, number, or boolean. Every expanded value must preserve the target's JSON type. Only the selected scalar values appear in the HTTP body and `settings.request`.
+* Keep the question, tool identities and destinations, permissions, data sources, filters, `tool_choice`, and `include` fixed. For `http_json`, the endpoint owner must enforce access restrictions on application-specific fields.
 
 ## Endpoint protocols
 
@@ -162,7 +187,7 @@ The examples omit the shared benchmark location inputs. File search and MCP use 
 
 ### File search with retrieval evidence
 
-The standard `include` field requests the passages needed for faithfulness scoring. The first candidate (`{}`) uses the supplied settings. The other two candidates vary the result count, relevance threshold, and output token limit together. [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
+The standard `include` field requests the passages needed for faithfulness scoring. The first group evaluates the original request. The next two groups pair each output token limit and relevance threshold with two retrieval limits, yielding five candidates in total. [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
 
 ```yaml
 endpoint_secret_name: search-endpoint
@@ -185,17 +210,17 @@ endpoint_config:
 search_space_config:
   candidate_sets:
     - {}
-    - /tools/0/max_num_results: 5
+    - /tools/0/max_num_results: [5, 3]
       /tools/0/ranking_options/score_threshold: 0.45
       /max_output_tokens: 500
-    - /tools/0/max_num_results: 20
+    - /tools/0/max_num_results: [10, 20]
       /tools/0/ranking_options/score_threshold: 0.1
       /max_output_tokens: 1200
 ```
 
 ### MCP with a fixed tool allowlist
 
-The endpoint resolves MCP calls within the request. The allowlist exposes only the read-only `lookup_catalog` tool. The sweep varies the output token limit. The benchmark supplies reference answers for Unitxt answer correctness. [MCP tool filtering](https://developers.openai.com/api/docs/guides/tools-connectors-mcp#filtering-tools)
+The endpoint resolves MCP calls within the request. The allowlist exposes only the read-only `lookup_catalog` tool. The sweep evaluates output token limits of 500, 750, and 1000. The benchmark supplies reference answers for Unitxt answer correctness. [MCP tool filtering](https://developers.openai.com/api/docs/guides/tools-connectors-mcp#filtering-tools)
 
 ```yaml
 endpoint_secret_name: search-endpoint
@@ -214,8 +239,7 @@ endpoint_config:
         require_approval: never
 search_space_config:
   candidate_sets:
-    - {}
-    - /max_output_tokens: 1000
+    - /max_output_tokens: {min: 500, max: 1000, step: 250}
 ```
 
 ### HTTP JSON endpoint with retrieved passages
@@ -275,7 +299,7 @@ Each `pattern.json` below represents the second candidate in its respective swee
   "name": "Pattern1",
   "template_id": "custom_rag",
   "iteration": 1,
-  "max_combinations": 3,
+  "max_combinations": 5,
   "duration_seconds": 48,
   "settings": {
     "request": {
