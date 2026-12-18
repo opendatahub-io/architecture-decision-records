@@ -38,7 +38,7 @@ FIPS 140-3 validates cryptographic modules, not applications. Data Connect Hub t
 ## Goals
 
 * Use the RHEL OpenSSL FIPS provider supplied by the runtime image for the supported TLS and cryptographic operations of `rest-service` and `flight-service`.
-* Avoid statically linked Rust or other non-OpenSSL TLS backends in the production service binaries.
+* Avoid statically linked Rust or other non-OpenSSL TLS backends and non-TLS cryptographic implementations in the production service binaries.
 * Keep the existing rustls, tonic, Arrow Flight, actix-web, and connector architecture.
 * Fail closed when `DCH_REQUIRE_FIPS=1` is set and either OpenSSL context or the rustls configuration cannot establish FIPS operation.
 * Make the property observable through startup logs, negative tests, dynamic linkage checks, dependency-policy checks, and live TLS negotiation.
@@ -131,6 +131,8 @@ Implemented controls include:
 * Release evidence must also record image digests, package versions, the FIPS provider module version and active CMVP certificate, dynamic linkage, logs, and live TLS 1.2/1.3 negotiation using approved AES-GCM suites and NIST curves.
 
 The negative test proves routing: cryptography correctly sent through the provider layer cannot obtain an algorithm from the base-only configuration. Functional success under that configuration would demonstrate that an operation bypassed OpenSSL and must be treated as a defect.
+
+Upstream SQLx uses MD5 for PostgreSQL password authentication. The FIPS fork gates that path, and its `md-5` dependency, behind the non-default `postgres-password-auth` feature. Data Connect Hub enables the PostgreSQL driver with default features disabled and does not enable password authentication, so `md-5` is absent from the production dependency graph.
 
 ## Alternatives
 
