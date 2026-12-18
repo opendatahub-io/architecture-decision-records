@@ -13,20 +13,18 @@
 
 ## Decision
 
-Provide a dedicated KFP pipeline to evaluate and optimize deployed RAG applications. Each run selects one wire profile and supplies one endpoint configuration.
+Provide a dedicated KFP pipeline to evaluate and optimize a deployed RAG application. Each run uses one endpoint, one request, and one protocol.
 
-| Profile | Use |
+| Protocol | Use |
 | --- | --- |
-| `responses.v1` (default) | Use the standard OpenAI Responses API with the built-in request schema and final-answer parser. Supported tools include file search, web search, and MCP. |
-| `https_json.v1` | Call an existing JSON endpoint with one synchronous POST over HTTPS. The endpoint owner supplies a base request and explicit mappings for the benchmark question, final answer, and optional retrieval evidence. |
+| `responses` | Call the OpenAI Responses API. AutoRAG supplies the question and reads the final assistant message using the standard API fields. |
+| `http_json` | Call a JSON endpoint over HTTPS. The endpoint owner specifies where to insert the question and where to read the answer and optional retrieved passages. |
 
-Both profiles return one completed text answer per benchmark question and use the same experiment and evaluation workflow.
-
-AutoRAG owns request validation, experiment orchestration, evaluation, ranking, artifacts, and MLflow tracking. The endpoint owns tool execution, retrieval and generation, any existing index, and the semantics of every advertised control. A customer-managed proxy can implement the same contract for an existing service.
+AutoRAG applies candidate settings, evaluates answers against a shared benchmark, ranks candidates, and records results in MLflow. The endpoint handles retrieval, tool execution, and generation.
 
 ## Why
 
-Customers can tune services they already run without importing their code or preparing a second corpus. The same contract drives the Dashboard, validation, and replay of the winning request. Separating request compatibility from evaluation evidence lets the same pipeline evaluate endpoints with different tools and makes it clear which metrics each configuration can support.
+Teams with an existing RAG application want to measure how changing settings such as the retrieval limit or relevance threshold affects answer quality. They can run the same questions against each configuration without moving their corpus, rebuilding an index, or sharing application code. The winning settings can be reused against the same endpoint.
 
 ## Scope
 
@@ -36,9 +34,9 @@ The first version supports independent benchmark questions and a single final te
 
 | Pipeline input | Role |
 | --- | --- |
-| `custom_rag_secret_name` | Name of the Secret backing the authorized [HTTP Endpoint Connection](#http-endpoint-connection) for the RAG application or customer proxy. |
-| `custom_rag_config` | Endpoint configuration with a wire profile, base request, profile-specific settings, and optional evidence rules. |
-| `search_space_config` | Required for both profiles. Supply a non-empty `candidate_sets` list. Use `candidate_sets: [{}]` to evaluate the base request once. |
+| `endpoint_secret_name` | Name of the Secret backing the authorized [HTTP Endpoint Connection](#http-endpoint-connection) for the RAG application or customer proxy. |
+| `endpoint_config` | Required. See [Endpoint configuration](#endpoint-configuration) for the fields each protocol requires. |
+| `search_space_config` | Provide at least one entry in `candidate_sets`. Use `candidate_sets: [{}]` to evaluate the supplied request once. |
 | `test_data_secret_name`, `test_data_bucket_name`, `test_data_key` | Benchmark access and location. See [Custom RAG benchmark data](#custom-rag-benchmark-data). |
 | `eval_embedding_secret_name` | Optional Secret for the evaluation embedding model served through an OpenAI-compatible MaaS gateway or a directly hosted OpenAI-compatible endpoint. Omit it to skip metrics that require embeddings, such as Ragas answer relevancy. |
 | `eval_llm_secret_name` | Secret for the evaluation LLM served through an OpenAI-compatible MaaS gateway or a directly hosted OpenAI-compatible endpoint. Required for Ragas metrics. |
@@ -47,196 +45,129 @@ The first version supports independent benchmark questions and a single final te
 
 ### HTTP Endpoint Connection
 
-Both wire profiles use the same RHOAI **HTTP Endpoint** Connection type. The Dashboard uses Connection type metadata to identify compatible Connections and labels the destination **Endpoint URL**. AutoRAG reads two keys from the referenced Secret in the run's namespace.
+Both protocols use the same RHOAI **HTTP Endpoint** Connection type. The Dashboard uses Connection type metadata to identify compatible Connections and labels the destination **Endpoint URL**. AutoRAG reads two keys from the referenced Secret in the run's namespace.
 
 | Secret key | Requirement |
 | --- | --- |
-| `ENDPOINT_URL` | Required. For `responses.v1`, supply the HTTPS base URL, optionally ending in `/v1`. For `https_json.v1`, supply the full HTTPS operation URL, including the path. |
+| `ENDPOINT_URL` | Required. For `responses`, supply the HTTPS base URL, optionally ending in `/v1`. For `http_json`, supply the full HTTPS operation URL, including the path. |
 | `API_KEY` | Optional. Supply the raw token. AutoRAG sends `Authorization: Bearer <API_KEY>` when the key is present. Omit the key for unauthenticated requests. |
 
-AutoRAG uses these rules for preflight, benchmark evaluation, and replay. A customer proxy can handle other authentication schemes required by downstream services.
+AutoRAG uses these rules for benchmark evaluation and replay. A customer proxy can handle other authentication schemes required by downstream services.
 
 ### Evaluator model Secrets
 
 Use authorized model Secrets from the run's namespace. MaaS and directly hosted evaluator models use `OPENAI_BASE_URL` for the API base URL and `OPENAI_MODEL` for the model ID. Authenticated endpoints also require `OPENAI_API_KEY`. The LLM and embedding Secrets can point to the same MaaS gateway and each specify the model ID for its role. [ADR 0002 model Secrets](./ODH-ADR-0002-experiment-settings.md#model-secrets)
 
-Runs using only evaluators that make no model calls can omit both model Secret inputs. AutoRAG uses the same evaluator models for every candidate in the experiment. `custom_rag_config.request.model` belongs to the RAG endpoint's request, and `custom_rag_secret_name` supplies that endpoint's Connection.
+For Unitxt metrics alone, omit both `eval_llm_secret_name` and `eval_embedding_secret_name`. To include Ragas metrics, supply `eval_llm_secret_name`. Without `eval_embedding_secret_name`, AutoRAG skips metrics that require embeddings, such as `ragas:answer_relevancy`.
+
+AutoRAG uses the same evaluator models for every candidate in the experiment. `endpoint_config.request.model` belongs to the RAG endpoint's request, and `endpoint_secret_name` supplies that endpoint's Connection.
 
 ### Custom RAG benchmark data
 
-The benchmark is a non-empty JSON array using the field names from [ADR 0002](./ODH-ADR-0002-experiment-settings.md#benchmark-json). The Dashboard and ai4rag apply the following rules for remote endpoints.
+Use the [ADR 0002 benchmark format](./ODH-ADR-0002-experiment-settings.md#benchmark-json). Each row requires `question`. Include `correct_answers` on every row when a metric uses reference answers. For Custom RAG, `correct_answer_document_keys` is optional. The pipeline skips corpus validation and excludes document-hit metrics even when keys are supplied.
 
-| Field | Requirement |
-| --- | --- |
-| `question` | Required non-empty string on every row. |
-| `correct_answers` | Required on every row for metrics that use reference answers. |
-| `correct_answer_document_keys` | Required on every row for document-hit metrics. Use the remote endpoint's canonical document keys. |
+### Endpoint configuration
 
-Validate each supplied reference field as a non-empty array of non-empty strings. An omitted field makes metrics that depend on it ineligible for the whole run. Reject the run if the selected objective is ineligible. A question-only benchmark can use `unitxt:faithfulness` when the endpoint exposes passage evidence. The remote endpoint owns the corpus, so validation requires no local document inventory or ingestion step.
+For `responses`, the only required fields in `endpoint_config` are `protocol` and `request`. AutoRAG uses the [Responses API](#responses-api) to insert the question and extract the answer. For `http_json`, supply a `mapping` object that identifies the question, answer, and optional retrieved passages.
 
-### Required endpoint contract
+| Field in `endpoint_config` | `responses` | `http_json` |
+| --- | --- | --- |
+| `protocol` | Required. Set to `responses`. | Required. Set to `http_json`. |
+| `request` | Required. JSON object with standard Responses API settings. AutoRAG supplies `input`. | Required. JSON object with a string placeholder for the question. |
+| `name` | Optional display name. | Optional display name. |
+| `mapping` | Rejected. | Required. See [HTTP JSON](#http-json). |
 
-`custom_rag_config` directly describes one mode. An endpoint owner can publish multiple templates for the same endpoint as separate ConfigMaps, GitOps files, or KFP presets. Each run supplies one template and can reuse the same Connection. The base request defines the mode, data sources, and access scope for the experiment.
+For passage-based metrics with `responses`, configure `file_search` and include `file_search_call.results` in `request.include`. AutoRAG extracts the passages automatically.
 
-| Field | Requirement |
-| --- | --- |
-| `api_version`, `name` | Wire profile and optional display name. Omitting the profile selects `responses.v1`. AutoRAG derives the contract digest. |
-| `request` | Required base JSON object. For `https_json.v1` it includes a string placeholder at `input_path`. |
-| `input_path`, `answer_path` | Required for `https_json.v1` only. JSON Pointers relative to the request and response roots, respectively. |
-| `evidence` | Optional extraction rules for retrieved passages and, when needed, canonical benchmark document keys. The rule shape depends on the profile. |
+All paths use [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901) syntax. AutoRAG builds the HTTP body from `request` after applying candidate settings and inserting the question. It records the selected protocol in `inference.runtime_spec.protocol`.
 
-The Dashboard and pipeline apply the same validation rules to fixed runs and sweeps. Mappings and other configuration metadata stay out of the HTTP body. The endpoint remains responsible for applying settings, enforcing authorization, and rejecting unsupported combinations.
+### Candidate selection
 
-Template settings apply to the JSON body. Endpoint owners supply downstream credentials and protocol translation through the endpoint or their proxy.
+Each entry in `search_space_config.candidate_sets` maps JSON Pointers to replacement values. Apply each entry independently to `endpoint_config.request`. For example, `/hybrid_search_params/top_k` changes a nested retrieval limit. An empty map evaluates the request unchanged.
 
-### Fixed settings and candidate selection
+Overrides must target existing strings, numbers, or booleans and preserve their JSON types. Keep the question, tool identities and destinations, permissions, data sources, filters, `tool_choice`, and `include` fixed. For `http_json` endpoints, the endpoint owner must enforce access restrictions on application-specific fields.
 
-`search_space_config.candidate_sets` is an ordered list of override maps. Reject a missing `search_space_config` or a missing or empty `candidate_sets` list at submission. Each map defines one candidate. An empty map (`{}`) selects the base request. Include it in a sweep to evaluate the defaults alongside other candidates.
+Evaluate distinct requests in first-seen order up to `optimization_max_rag_patterns`.
 
-The Dashboard discovers scalar fields by traversing `custom_rag_config.request`. The experiment author selects which fields to vary by supplying their JSON Pointers as keys in the override maps. For example, `/hybrid_search_params/top_k` targets the nested `top_k` field. The union of the keys across all maps defines the search dimensions for the run. To vary multiple fields together, put their overrides in the same map.
+## Endpoint protocols
 
-For both profiles, validate each pointer against the base request. Reject missing paths, protected fields and their descendants, and targets other than strings, numbers, or booleans. Each override must preserve the target's JSON type. For `responses.v1`, also validate the composed request against the built-in schema.
+`RemoteRAGTemplate` in ai4rag sends one synchronous HTTPS POST per question and candidate. Both protocols require HTTP 200 and a text answer.
 
-Apply each map independently to the base request, retain omitted values, and deduplicate identical requests in first-seen order. Evaluate eligible candidates in that order until the budget is exhausted. GAM ranks the completed candidates by the selected objective.
+### Responses API
 
-In `responses.v1`, the built-in profile defines protected paths for each standard tool type. For example, it protects `type`, `server_url`, `allowed_tools`, `require_approval`, `vector_store_ids`, and `filters` wherever they apply under `/tools/<index>/`, as well as top-level `tool_choice` and `include`. Tool count and order, identities, destinations, tool allowlists, approval settings, data-source bindings, and access filters stay fixed. For `https_json.v1`, AutoRAG rejects overrides at `input_path`. The experiment author must exclude data-source bindings and access controls from candidate maps. The endpoint enforces these restrictions because field names and types alone cannot identify their purpose. Both profiles validate the base request and search declarations before preflight and each composed request before transmission.
+Use the [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create). Append `/responses` to a base URL ending in `/v1`, otherwise append `/v1/responses`. Trim trailing slashes first and preserve gateway prefixes. The URL identifies the major API version. OpenAI allows [backwards-compatible additions](https://developers.openai.com/api/reference/overview#backwards-compatibility) within a major version. AutoRAG does not require a separate schema version or a user-supplied schema.
 
-## Wire contract and evaluation
+AutoRAG sets `input` to the benchmark question and sends `stream: false` and `store: false`. The endpoint completes all tool calls within the request. For a completed response (`object: "response"`, `status: "completed"`), concatenate the `output_text` blocks of the final assistant message in `output[]` in order.
 
-`RemoteRAGTemplate` in ai4rag uses the selected profile to build the HTTPS request and extract a final answer and any declared evidence. Both profiles pass those results to the same evaluators. The endpoint resolves retrieval, tools, and generation within the call.
+When file search results are included, read `results[].text` from completed file search calls in output order. Citations alone do not supply passages. [File search results](https://developers.openai.com/api/docs/guides/tools-file-search#include-search-results-in-the-response)
 
-### Responses API (`responses.v1`)
+### HTTP JSON
 
-Build the HTTPS POST URL from the Connection's base URL. Trim trailing slashes from the path and preserve gateway prefixes. Append `/responses` if the final path segment is `v1`, otherwise append `/v1/responses`. For example, both `https://example.com/gateway` and `https://example.com/gateway/v1/` resolve to `https://example.com/gateway/v1/responses`. Apply this rule to preflight, evaluation, and replay.
+AutoRAG sends the JSON request to the exact Connection URL. The `mapping` object stays out of the HTTP body.
 
-The built-in, versioned schema defines the supported synchronous subset of the [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create). Accept only standard request fields, tool types, and output item types defined by that schema. Reject endpoint-supplied schemas and custom wire fields for this profile. Use `https_json.v1` for an endpoint that requires proprietary request fields, tool types, or response mappings.
+| Field in `mapping` | Requirement | Pointer starts at |
+| --- | --- | --- |
+| `question` | Required. Selects the string placeholder AutoRAG replaces with each benchmark question. | Request root |
+| `answer` | Required. Selects the final answer string. | Response root |
+| `contexts.path` | Required when `contexts` is present. Selects the array of retrieved passages. | Response root |
+| `contexts.text` | Required when `contexts` is present. Selects the passage text. | Each item in the selected array |
 
-AutoRAG validates the base request and injects `input`, `stream: false`, and `store: false`. The profile reserves those fields and the conversation, previous-response, and background controls. The configuration can supply fixed `tool_choice` and `include` values. The endpoint must complete tool execution within the call.
+Include `mapping.contexts` for passage-based metrics. Otherwise it is optional. The question and answer mappings must resolve to strings.
 
-A successful call returns HTTP 200, `object: "response"`, and `status: "completed"`. Find the final assistant `message` in `output[]` and concatenate its `content[]` blocks of type `output_text` in order. Require an unambiguous, non-empty answer. Evidence rules can select standard tool results such as `file_search_call.results`.
+## Evaluation
 
-#### Deployed AutoRAG agents
+Use the [ADR 0005 metrics](./ODH-ADR-0005-rag-pattern-evaluation.md#metric-catalog) supported by the benchmark, protocol, and evaluator Secrets. At submission, select the same metrics for all candidates and reject an ineligible `optimization_metric`. Answer correctness requires reference answers. Faithfulness requires passage text. Ragas context recall and precision require both passages and a reference answer.
 
-For an [AutoRAG one-click deployment](./ODH-ADR-0004-rag-pattern-inference.md#responses-compatible-request) that supplies its own model, use `request: {}` to evaluate the mounted defaults. For a sweep, include the standard controls the deployment supports in the base request and vary them through `candidate_sets`. The store, embedding model, and retrieval settings stay fixed.
+If a response contains no retrieved passages, skip only the metrics that require them for that benchmark row. `custom:overall_score` averages the other available scores with equal weight and requires at least one score.
 
-An agent that returns only a final message supports answer-based evaluation. If the agent exposes passages in a proprietary response field, use `https_json.v1` with explicit answer and evidence mappings for that endpoint.
-
-### Custom JSON endpoint (`https_json.v1`)
-
-AutoRAG sends one `POST` with an `application/json` body to the exact HTTPS URL supplied by the Connection. A successful call returns HTTP 200 with an `application/json` response containing a JSON object with a final answer. The base request defines the payload structure and default values. The endpoint validates supported values and combinations.
-
-1. At submission, validate the JSON Pointer syntax for all mappings. Check that `input_path` resolves to an existing string placeholder in the base request. Before each call, apply the candidate overrides and replace the placeholder with the question.
-2. Read a non-empty string at `answer_path` in the response. A missing path, an empty answer, or a value of the wrong type is a contract failure.
-3. When evidence is configured, resolve the declared result array and passage text. Extract document keys when `document_id_path` is declared. The request body and reply use the endpoint owner's field names.
-
-### Evidence and metric eligibility
-
-* For `responses.v1`, each evidence rule selects items in `output[]` whose `type` matches the rule's `output_type`. Declare at most one rule per standard tool output type. When evidence is configured, at least one item must match. For every matching item, `results_path` must resolve to an array relative to that item.
-* For `https_json.v1`, the configuration can declare one evidence mapping. Its `results_path` resolves from the response root to an array.
-
-In both profiles, `text_path` is required and must resolve relative to each result to a non-empty passage string. `document_id_path` is optional for passage-based metrics. When declared, it resolves relative to each result and must yield a non-empty document key. Use literal JSON Pointers to address existing values. The endpoint or proxy exposes results as a JSON array.
-
-Document-hit metrics require `document_id_path` in every declared evidence rule and a non-empty `correct_answer_document_keys` list on every benchmark row. AutoRAG populates `answer_contexts[].document_key` only for evidence rules that declare `document_id_path`. It copies returned keys unchanged and scores hits by exact string equality against the benchmark keys. A non-empty string with no match counts as a miss, even if it comes from a different namespace. If all returned keys miss, the row records zero document hits. Preserve every passage in `answer_contexts` even when its rule omits `document_id_path`.
-
-Emit passages in source order, using output-item and result order for Responses. Preserve duplicates, step boundaries, and source metadata such as scores or queries when provided. Record `context_source: "retrieval_results"` for this evidence. Concatenated results do not establish a global rank or prove which passages generation used.
-
-Custom RAG uses the metric IDs from [ADR 0005](./ODH-ADR-0005-rag-pattern-evaluation.md#metric-catalog). It determines the active metrics from the run inputs without a preset. The table lists requirements beyond the benchmark question and captured answer. Reference answers and benchmark document keys must be available on every row for metrics that require them.
-
-| Metric | Additional requirements |
-| --- | --- |
-| `unitxt:answer_correctness` | At least one reference answer. |
-| `unitxt:faithfulness` | Passage evidence. |
-| `unitxt:context_correctness` | Ranked passages with document keys and benchmark document keys. |
-| `ragas:faithfulness` | Passage evidence and an evaluation LLM. |
-| `ragas:answer_relevancy` | An evaluation LLM and an evaluation embedding model. |
-| `ragas:context_precision` | Ranked passages, a reference answer, and an evaluation LLM. |
-| `ragas:context_recall` | Passage evidence, a reference answer, and an evaluation LLM. |
-
-For ranked metrics, the endpoint owner sets `ranked: true` on a single evidence rule to declare that each response supplies one result array in rank order. The default is `false`. Validate that exactly one matching array is present when ranking is declared. When the configuration omits evidence rules, omit `answer_contexts` from evaluation rows.
-
-An empty array represents a completed retrieval with no matches. Missing declared evidence, malformed results, and invalid values at a declared `document_id_path` are contract errors.
-
-Hosted web search commonly returns URL citations and source lists. Metrics such as faithfulness and context precision require the endpoint or proxy to expose the actual retrieved passages. Document-hit metrics also require the benchmark document keys. [Web search citations and sources](https://developers.openai.com/api/docs/guides/tools-web-search)
-
-Before preflight, select every metric whose requirements are met and freeze the list for the run. AutoRAG computes these metrics locally and records their IDs. Omitting an evaluator Secret excludes the metrics that need it. A supplied but invalid Secret fails validation. `custom:overall_score` is the equal-weight mean of all active metrics in the table and requires at least one active metric. If a constituent score is missing, the composite is unavailable for that row. Unavailable usage is recorded as unavailable.
-
-### Preflight and failures
-
-The Dashboard shows eligible objectives based on the benchmark inputs, declared evidence, and selected evaluator Secrets. Require the user to select an `optimization_metric` explicitly at submission. Validate the contract, search space, and objective eligibility locally. Reject a missing, unqualified, or ineligible objective. Validate the Secrets for the models used by the metrics scheduled for scoring. Before probing the RAG endpoint, verify that each model supports its required role at the endpoint configured in its Secret.
-
-Preflight sends the same representative benchmark question for the first 10 requests in the normalized candidate sequence, or every request if the sequence is shorter. A fixed run probes its base request. Preflight checks endpoint access, final-answer conformance, and declared evidence. The pipeline records which candidates were probed and their results.
-
-Request timeouts, concurrency, and retries are pipeline execution settings. Retry transient failures within the execution budget. A candidate that fails preflight is recorded and excluded. Unprobed candidates remain eligible for evaluation. Preflight consumes no candidate budget. Each candidate consumes one slot when benchmark evaluation starts, even if it later fails. Retries use the same slot.
-
-### Benchmark completeness and ranking
-
-Each candidate must return a valid response and produce all scores required by `optimization_metric` for every benchmark row. An exhausted timeout, a refusal that leaves no valid answer, invalid evidence, or a missing required evaluator score makes the candidate incomplete. Retain the row failures and completed row scores for diagnosis. Compute the ranking objective over the full benchmark only. Incomplete candidates receive no ranking score and cannot win, even if 95% of their rows succeeded.
-
-Stop immediately on endpoint authentication or authorization errors or a confirmed contract failure shared by all candidates. A failure attributed to particular request values or benchmark inputs affects that candidate. Continue within budget while eligible candidates remain. If none produces a complete evaluation, surface an unsuccessful run with diagnostics and no winner. A run with at least one complete candidate may rank the complete candidates and reports incomplete candidates separately.
+Each entry in `answer_contexts` contains `text` and may include `document_key` when available. For both protocols, AutoRAG records retrieved passages in `answer_contexts` in the order returned by the endpoint and uses that order for `ragas:context_precision`. Omit the field when passages are unavailable, including when the model skips file search. An empty array means retrieval completed with no matches.
 
 ## Artifacts and inference
 
-* `responses.v1` uses `template_id: "custom:remote_responses"` and `inference.kind: "remote_responses"`. `https_json.v1` uses `template_id: "custom:remote_https_json"` and `inference.kind: "remote_https_json"`. Neither profile generates an indexing recipe, indexing notebook, deployment `runtime_spec`, or starter kit.
-* `settings.request` records the effective non-secret winning HTTP body with the per-question value excluded. For `responses.v1`, save the request after candidate overrides and before injecting `input`, `stream`, and `store`. On replay, validate the saved request and inject the new question as `input`, `stream: false`, and `store: false`. For `https_json.v1`, retain the placeholder at `input_path` and replace it with the new question on replay.
-* `inference.remote_spec` records the Connection reference, optional display name, and a contract snapshot of the resolved profile, base request, and the profile's input, output, and evidence mappings as applicable. For `responses.v1`, include the built-in schema version. Compute `contract_digest` as SHA-256 over the snapshot serialized as canonical JSON. The run also retains the effective search space, evaluation rows, and candidate completeness. [JSON Canonicalization Scheme](https://www.rfc-editor.org/rfc/rfc8785.html)
-* Optimization, generated inference notebooks, and Dashboard testing use the same remote client. Inference supplies a new question, resolves the authorized Connection, and reuses the saved request. The saved configuration supports replay. Endpoint implementation and data may change independently.
-* MLflow uses the parent run and per-pattern child runs from [ADR 0006](./ODH-ADR-0006-mlflow-integration.md). Record the contract digest, optional display name, non-secret settings, metrics, and artifact references.
+Both protocols use `template_id: "custom_rag"` in [`pattern.json`](./ODH-ADR-0004-rag-pattern-inference.md#patternjson). The shared `inference.runtime_spec` references an existing endpoint. Omit `indexing` and the deployment fields `framework`, `image`, and `config_map`.
 
-### Optional RAGAS-compatible export
-
-For optional external scoring in EvalHub, consumers can derive a JSONL file on demand from a candidate's recorded evaluation rows. The format uses one object per benchmark row with a valid response and the field names expected by the RAGAS adapter. [EvalHub RAGAS dataset format](https://github.com/eval-hub/eval-hub-contrib/tree/main/adapters/ragas#dataset-format)
-
-| Export field | Source |
+| Field | Value |
 | --- | --- |
-| `user_input` | Benchmark `question`. |
-| `response` | Captured `answer`. |
-| `reference` | First entry in `correct_answers`, following AutoRAG's Ragas evaluator. Omit if no reference answer is available. |
-| `retrieved_contexts` | Ordered list of passage strings from `answer_contexts[].text`. Omit when evidence is unavailable. Use an empty array when retrieval returned no results. |
+| `settings.request` | Request after applying the candidate overrides. For `responses`, save it before injecting `input`, `stream`, and `store`. For `http_json`, retain the question placeholder. |
+| `settings.mapping` | Required for `http_json`. Copy `endpoint_config.mapping` unchanged. Omit for `responses`. |
+| `inference.runtime_spec.protocol` | Protocol from `endpoint_config.protocol`. |
+| `inference.runtime_spec.name` | Optional display name from `endpoint_config.name`. |
+| `inference.runtime_spec.connections.endpoint_secret_name` | Reference to the HTTP Endpoint Connection supplied through `endpoint_secret_name`. |
 
-`evaluation_results.json` remains the source for row-level scores, retrieval evidence, and document keys. The JSONL export follows the same access and retention rules. [ADR 0005 evaluation results](./ODH-ADR-0005-rag-pattern-evaluation.md#evaluation_resultsjson)
+Replay resolves the Connection and applies the [protocol rules](#endpoint-protocols) to the saved request with a new question. The endpoint and its data can change independently. See the [pattern examples](#pattern-examples).
+
+Retain the search space, row-level results, and candidate status with the run. Follow [ADR 0006](./ODH-ADR-0006-mlflow-integration.md) for MLflow parent and per-pattern child runs.
 
 ## Security and privacy
 
-Benchmark questions and instructions go to the selected endpoint. Both profiles require HTTPS and certificate verification for authorized Connections. Reject non-HTTPS URLs and redirects. Credentials are resolved from the Connection for the selected destination. Credentials stay out of request settings, logs, and artifacts. The endpoint owns downstream tool authorization. Users select a configuration whose data sources and tools are appropriate for the benchmark. Retrieved content follows evaluation-artifact access and retention rules. Model-based evaluators receive the answers and contexts they require.
+Benchmark questions and instructions go to the selected endpoint. Both protocols require HTTPS and certificate verification for authorized Connections. Reject non-HTTPS URLs and redirects. Credentials are resolved from the Connection for the selected destination. Credentials stay out of request settings, logs, and artifacts. The endpoint owns downstream tool authorization. Users select a configuration whose data sources and tools are appropriate for the benchmark. Retrieved content follows evaluation-artifact access and retention rules. Model-based evaluators receive the answers and contexts they require.
 
-The `responses.v1` profile rejects credential-bearing fields, including MCP `authorization` and `headers`, even when their values are empty or null. It also rejects tool URLs with embedded credentials, including user info and signed query strings. Apply the same credential policy to the base request and candidate overrides in `https_json.v1`. The endpoint or proxy supplies downstream credentials at runtime. [Responses API MCP fields](https://developers.openai.com/api/reference/resources/responses/methods/create)
+The `responses` protocol rejects credential-bearing fields, including MCP `authorization` and `headers`, even when their values are empty or null. It also rejects tool URLs with embedded credentials, including user info and signed query strings. Apply the same credential policy to the request and candidate overrides in `http_json`. The endpoint or proxy supplies downstream credentials at runtime. [Responses API MCP fields](https://developers.openai.com/api/reference/resources/responses/methods/create)
 
-Validate the base request, mappings, and candidate overrides at submission, before persisting KFP run parameters or recording input values in logs or artifacts. The pipeline repeats these checks before preflight and saves the contract snapshot, effective search space, and winning request only from validated configuration. Validation diagnostics identify the rejected field and reason without echoing the supplied value or raw configuration.
+Validate the request, mappings, and candidate overrides before persisting KFP parameters and again before execution. Diagnostics identify the rejected field and reason without echoing the supplied value or raw configuration.
 
 ## Alternatives
 
 | Alternative | Decision |
 | --- | --- |
-| Hard-code a single `file_search` profile | A small first implementation, but creates an AutoRAG change for each new tool or provider request shape. Use it as a reference configuration. |
+| Hard-code a single `file_search` configuration | A small first implementation, but creates an AutoRAG change for each new tool or provider request shape. Use it as a reference configuration. |
 | Extend the document-indexing pipeline | A dedicated remote pipeline has fewer inputs because the remote endpoint already owns its data and tools. |
 | Execute customer code or tool calls in AutoRAG | Keep tool execution and any protocol translation with the endpoint or its proxy. |
 
 ## Examples
 
-The examples omit the shared benchmark location inputs. The file-search and MCP examples use the default `responses.v1` profile and can share a Connection. The final example uses `https_json.v1` with a Connection pointing to a custom operation.
-
-### Deployed AutoRAG agent with a final answer
-
-This fixed run uses the mounted model and compares the final answer with the benchmark's reference answers.
-
-```yaml
-custom_rag_secret_name: deployed-autorag
-optimization_metric: unitxt:answer_correctness
-custom_rag_config:
-  request: {}
-search_space_config:
-  candidate_sets: [{}]
-```
+The examples omit the shared benchmark location inputs. File search and MCP use the `responses` protocol. The final example uses `http_json` with the full operation URL in its Connection.
 
 ### File search with retrieval evidence
 
-This template uses the built-in schema alone. The endpoint returns the full benchmark key, such as `product-manuals/xr-200-manual.pdf`, in each result's `attributes.doc_id`. `/filename` also works if the endpoint returns the full canonical key in that field. The sweep evaluates the base request (`{}`) and two alternatives that vary the result count, relevance threshold, and output token limit together. [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
+The standard `include` field requests the passages needed for faithfulness scoring. The first candidate (`{}`) uses the supplied settings. The other two candidates vary the result count, relevance threshold, and output token limit together. [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
 
 ```yaml
-custom_rag_secret_name: search-endpoint
+endpoint_secret_name: search-endpoint
 optimization_metric: ragas:faithfulness
 eval_llm_secret_name: evaluation-llm
-custom_rag_config:
+endpoint_config:
+  protocol: responses
   name: warranty_search
   request:
     model: customer-rag
@@ -249,11 +180,6 @@ custom_rag_config:
           score_threshold: 0.25
     tool_choice: {type: file_search}
     include: [file_search_call.results]
-  evidence:
-    - output_type: file_search_call
-      results_path: /results
-      text_path: /text
-      document_id_path: /attributes/doc_id
 search_space_config:
   candidate_sets:
     - {}
@@ -270,9 +196,10 @@ search_space_config:
 The endpoint resolves MCP calls within the request. The allowlist exposes only the read-only `lookup_catalog` tool. The sweep varies the output token limit. The benchmark supplies reference answers for Unitxt answer correctness. [MCP tool filtering](https://developers.openai.com/api/docs/guides/tools-connectors-mcp#filtering-tools)
 
 ```yaml
-custom_rag_secret_name: search-endpoint
+endpoint_secret_name: search-endpoint
 optimization_metric: unitxt:answer_correctness
-custom_rag_config:
+endpoint_config:
+  protocol: responses
   name: catalog_search
   request:
     model: customer-catalog
@@ -289,15 +216,15 @@ search_space_config:
     - /max_output_tokens: 1000
 ```
 
-### Custom HTTPS JSON endpoint with passage-only evidence
+### HTTP JSON endpoint with retrieved passages
 
 The Connection points to an operation such as `https://rag.example.com/api/search`. The endpoint accepts a JSON question and returns a final answer and passages in its own format. AutoRAG replaces the `query` placeholder for each benchmark question and varies `top_k` and `alpha` together under `hybrid_search_params` while keeping the collection fixed.
 
 ```yaml
-custom_rag_secret_name: support-endpoint
+endpoint_secret_name: support-endpoint
 optimization_metric: unitxt:faithfulness
-custom_rag_config:
-  api_version: https_json.v1
+endpoint_config:
+  protocol: http_json
   name: support_search
   request:
     query: ""
@@ -305,11 +232,12 @@ custom_rag_config:
     hybrid_search_params:
       top_k: 5
       alpha: 0.5
-  input_path: /query
-  answer_path: /result/answer
-  evidence:
-    results_path: /result/passages
-    text_path: /text
+  mapping:
+    question: /query
+    answer: /result/answer
+    contexts:
+      path: /result/passages
+      text: /text
 search_space_config:
   candidate_sets:
     - {}
@@ -328,6 +256,149 @@ A response for that configuration has this shape.
     "passages": [
       {
         "text": "The controller includes a three-year warranty."
+      }
+    ]
+  }
+}
+```
+
+## Pattern examples
+
+Each `pattern.json` below represents the second candidate in its respective sweep. Both benchmarks include reference answers and omit document keys. The file search run supplies an evaluation LLM without an embedding model. The HTTP JSON run uses Unitxt alone. Each example lists every eligible metric and marks the selected objective. Durations and scores are illustrative.
+
+### Responses file search
+
+```json
+{
+  "name": "Pattern1",
+  "template_id": "custom_rag",
+  "iteration": 1,
+  "max_combinations": 3,
+  "duration_seconds": 48,
+  "settings": {
+    "request": {
+      "model": "customer-rag",
+      "max_output_tokens": 500,
+      "tools": [
+        {
+          "type": "file_search",
+          "vector_store_ids": [
+            "warranty-documents"
+          ],
+          "max_num_results": 5,
+          "ranking_options": {
+            "score_threshold": 0.45
+          }
+        }
+      ],
+      "tool_choice": {
+        "type": "file_search"
+      },
+      "include": [
+        "file_search_call.results"
+      ]
+    }
+  },
+  "inference": {
+    "runtime_spec": {
+      "protocol": "responses",
+      "name": "warranty_search",
+      "connections": {
+        "endpoint_secret_name": "search-endpoint"
+      }
+    }
+  },
+  "evaluation": {
+    "metrics": [
+      {
+        "name": "faithfulness",
+        "evaluator": "unitxt",
+        "scores": { "mean": 0.8937, "ci_low": 0.8661, "ci_high": 0.9173 }
+      },
+      {
+        "name": "answer_correctness",
+        "evaluator": "unitxt",
+        "scores": { "mean": 0.86, "ci_low": 0.829, "ci_high": 0.887 }
+      },
+      {
+        "name": "faithfulness",
+        "evaluator": "ragas",
+        "scores": { "mean": 0.9063, "ci_low": 0.8806, "ci_high": 0.9292 },
+        "optimization_metric": true
+      },
+      {
+        "name": "context_precision",
+        "evaluator": "ragas",
+        "scores": { "mean": 0.84, "ci_low": 0.812, "ci_high": 0.867 }
+      },
+      {
+        "name": "context_recall",
+        "evaluator": "ragas",
+        "scores": { "mean": 0.9, "ci_low": 0.873, "ci_high": 0.922 }
+      },
+      {
+        "name": "overall_score",
+        "evaluator": "custom",
+        "scores": { "mean": 0.88, "ci_low": 0.859, "ci_high": 0.901 }
+      }
+    ]
+  }
+}
+```
+
+### HTTP JSON with mapped passages
+
+```json
+{
+  "name": "Pattern2",
+  "template_id": "custom_rag",
+  "iteration": 1,
+  "max_combinations": 3,
+  "duration_seconds": 32,
+  "settings": {
+    "request": {
+      "query": "",
+      "collection": "support-docs",
+      "hybrid_search_params": {
+        "top_k": 10,
+        "alpha": 0.3
+      }
+    },
+    "mapping": {
+      "question": "/query",
+      "answer": "/result/answer",
+      "contexts": {
+        "path": "/result/passages",
+        "text": "/text"
+      }
+    }
+  },
+  "inference": {
+    "runtime_spec": {
+      "protocol": "http_json",
+      "name": "support_search",
+      "connections": {
+        "endpoint_secret_name": "support-endpoint"
+      }
+    }
+  },
+  "evaluation": {
+    "metrics": [
+      {
+        "name": "faithfulness",
+        "evaluator": "unitxt",
+        "scores": { "mean": 0.8842, "ci_low": 0.8521, "ci_high": 0.9123 },
+        "optimization_metric": true
+      },
+      {
+        "name": "answer_correctness",
+        "evaluator": "unitxt",
+        "scores": { "mean": 0.8558, "ci_low": 0.825, "ci_high": 0.883 }
+      },
+      {
+        "name": "overall_score",
+        "evaluator": "custom",
+        "scores": { "mean": 0.87, "ci_low": 0.844, "ci_high": 0.895 }
       }
     ]
   }
