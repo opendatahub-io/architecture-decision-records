@@ -46,10 +46,14 @@ The proposed hold keeps both 3.6 controllers reconciling while KServe upgrades. 
 
 Preflight checks whether 3.7 can serve each tenant’s models with the same access rules and configured limits. The RHOAI Operator compares the installation and tenant settings with the configurations qualified for the release. This includes the deployment type, FIPS settings, Redis and TLS requirements.
 
+MaaS skips reconciliation for resources marked `opendatahub.io/managed=false`. Check the live filters and policies as well. Some resources carry this annotation by default, and administrators can create policies without it.
+
 | Preflight finding | Effect on the upgrade |
 |---|---|
-| Known blocker | A custom `EnvoyFilter` on a tenant Gateway blocks the upgrade for the cluster. The administrator must remove the custom filter before retrying. This check excludes filters installed by platform controllers. |
-| Under review | Candidates include objects marked `opendatahub.io/managed=false`, tenants using `payload-processing-type: ipp`, dashboards that depend on subscription labels, network policies that exclude the proxy and manually installed `batch-auth` or `batch-ratelimit` policies. Which of these should block the upgrade remains open. |
+| Known blocker | A custom or locally modified `EnvoyFilter` on a tenant Gateway blocks migration for all tenants. Remove the custom filter or restore the platform filter to its expected 3.6 configuration before retrying. |
+| Policy customizations (under review) | Check custom or locally modified Kuadrant `AuthPolicy`, `TokenRateLimitPolicy` and `RateLimitPolicy` resources that affect tenant inference. Can 3.7 preserve the access rules and limits they enforce? |
+| Other candidates | Examples include resources excluded from reconciliation, tenants using `payload-processing-type: ipp`, network policies that exclude the proxy and manually installed `batch-auth` or `batch-ratelimit` policies. Which of these should block the upgrade remains open. |
+| Dashboard compatibility (under review) | The legacy usage dashboard and custom Prometheus queries may lose data if the `subscription` label disappears. The default MaaS dashboards read [Loki usage logs](policy-parity.md#usage-metrics-and-logs). Should preflight warn administrators and provide migration guidance, or block the upgrade? |
 | Advance notice | If a one-time usage reset is necessary, preflight warns admins which subscriptions could receive extra tokens in the current window. |
 
 The Operator reports all blockers together. Each entry names the tenant and resource, explains the incompatibility and gives the corrective action.
