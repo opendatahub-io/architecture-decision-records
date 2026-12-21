@@ -4,7 +4,7 @@
 | -------------- | ---------- |
 | Date           | 2026-09-29 |
 | Scope          | Open Data Hub Operator and integrated RHOAI modules |
-| Status         | Draft |
+| Status         | Accepted |
 | Authors        | [Davide Bianchi](@davidebianchi) |
 | Supersedes     | N/A |
 | Superseded by: | N/A |
