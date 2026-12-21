@@ -99,6 +99,8 @@ The ODH build of KServe watches `AITenant` status to determine which direct rout
 
 KServe keeps the other parents and deletes its route only when none remain. It retains the pool and endpoint picker. Only Gateways that still route directly to the `InferencePool` must accept it.
 
+A model can be published on the Gateway of a tenant in another namespace. On 3.6 the Gateway consents by accepting the model’s direct route under the listener’s `allowedRoutes`. Once direct routes are detached, that check has nothing to act on, for KServe models and external models alike. The proposal is a field on `AITenant` that names the namespaces a tenant accepts. AGC checks it before it writes a routing entry or copies a provider credential. When the field is unset, AGC evaluates the listener’s `allowedRoutes`, so the upgrade changes no behavior.
+
 **Missing tenant status must never cause ODH KServe to recreate a direct route.** If KServe cannot verify the Gateway claim or determine whether the upgrade has started, it leaves the route’s Gateway parent unchanged.
 
 After a restore, keep routes isolated until the platform verifies the upgrade state and live attachments. A replacement Gateway requires fresh verification even under the same name.
@@ -125,6 +127,7 @@ Examples include the payload processors’ `EnvoyFilter` and `DestinationRule` r
 | Runtime confirmation | How will Praxis identify each serving process and expire reports after configuration or replica changes? |
 | Drain and cleanup | How will the platform retain the 3.6 processors and counters? Who verifies that all serving Envoy replicas forward to Praxis, earlier requests have finished and final usage is recorded? |
 | Recovery | After a restart or restore, how can ODH KServe distinguish a 3.6 hold from an upgrade in progress if tenant status is missing? |
+| Tenant consent | Should `AITenant` name the namespaces whose models a tenant accepts, and should the field follow the shape of `allowedRoutes.namespaces`? Does AGC fall back to the listener’s `allowedRoutes` when it is unset? |
 
 ## Alternatives
 
