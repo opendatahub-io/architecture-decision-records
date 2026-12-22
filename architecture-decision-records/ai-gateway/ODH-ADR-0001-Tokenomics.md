@@ -14,6 +14,25 @@
 | Superseded by: | N/A |
 | Tickets        | |
 | Other docs:    | none |
+| Erratum        | 2026-12-22 — [commit-gated audit publication](#erratum-2026-12-22-commit-gated-audit-publication) |
+
+<a id="erratum-2026-12-22-commit-gated-audit-publication"></a>
+## Erratum (2026-12-22): Commit-gated audit publication
+
+This erratum changes the audit-visibility semantics of the decision below. The original ADR described the OTEL Collector fanning a usage record out to the Metering Service as a CloudEvent and, independently, to Loki as an OTEL log. That independent fan-out made Loki a pre-commit copy: it could contain usage the Metering Service had never committed, and it was treated as a recovery source for events lost before metering. This erratum supersedes every statement that the collector forwards the usage log to Loki and every statement that Loki can reconstruct or reconcile usage lost before the Metering commit. The original decision context is retained in the document history and summarized here; the current behavior is the one described below.
+
+The corrected semantics are:
+
+* Praxis emits exactly one OTLP usage record per completed inference. There is no gateway dual-write.
+* The collector performs durable intake: it persists the record before acknowledging it, transforms it into a CloudEvent, and delivers that CloudEvent to the Metering Service with at-least-once semantics.
+* Stable identity is carried end to end: Praxis generates `event_id` once, the collector copies it to the CloudEvent `id` and derives `source` from the OTLP resource identity, and the audit projection preserves both for deduplication and replay.
+* The Metering Service is the accounting system of record for the gateway: it is the only component that decides when a usage event is committed and audit-eligible. In `embedded` mode it also owns the accounting ledger in Postgres and commits each event idempotently. In `federated` mode the external platform owns the accounting ledger, and "commit" means confirmed acceptance by that platform (see [Commit and audit in federated mode](#commit-and-audit-in-federated-mode)).
+* Only after that commit may an audit record or projection be published to Loki, by the Metering Service's post-commit audit publisher. There is no pre-commit collector-to-Loki path.
+* If the Metering Service is unavailable, durable collector intake buffers the usage and no audit record is published for it. If Loki is unavailable, the Metering Service still commits and the audit publisher retries.
+
+This is one-directional ordering, not atomic both-or-neither. The Metering Service and Loki do not commit atomically, and exactly-once network delivery is not claimed. Retries are made safe by stable event identity, idempotent accounting, and audit deduplication; audit consumers deduplicate on that identity.
+
+The rationale is that Loki must be evidence of what was accounted, not a competing pre-accounting record. A record lost before the Metering commit cannot be repaired from Loki; it must be prevented by durable intake. The original independent fan-out was simpler and gave observability even during a Metering outage, but it allowed audit and reporting to diverge from the ledger and made pre-metering loss look recoverable when it was not. The admission, budget, and single-emission design is unchanged.
 
 ## What
 
@@ -30,6 +49,7 @@ Usage metering and budget enforcement is a major feature of AI Gateway and a ver
 * Define the contract between Praxis and the Metering Service for looking up the budget and quota status of a request's identity. Praxis asks with the identity it already resolved and receives an admission state; it does not evaluate policies, compute cost, or read counters itself.
 * Deliver that lookup as a crate the Metering Service publishes, so Praxis depends on the lookup API and not on how or where the status is stored.
 * Define end-to-end flows
+* Publish audit records to Loki only after the usage has been committed by the accounting system of record
 * Define the high-level integration with third-party solutions like M360 or OpenMeter, but the actual integration details may be subject to different ADRs in later phases
 * This is meant to be a usage metering solution as part of MaaS that works out of the box without bringing in new dependencies (such as Kafka) that customers need to install and manage. Customers don't need to perform extra installation steps in order to have usage metering and budget quota enforcement enabled.
 * Budget quota enforcement is intentionally kept as a separate concept from rate limiting. Rate limiting is a QoS topic that for now remains managed in MaaSSubscription at control plane level and applied by Praxis at data plane level.
@@ -41,10 +61,10 @@ Usage metering and budget enforcement is a major feature of AI Gateway and a ver
     * multi currency
     * invoices
     * billing cycles
-    * auditability and disputes
+    * billing-grade auditability and dispute resolution
 * This is not a generic competing solution for M360 or OpenMeter
 * Usage for other resource types apart from tokens, e.g., GPUs. However, the design is flexible so we can address other types of resources in the future.
-* The Metering Service storage does not represent the SoR for usage metering. The document will address this separation in the next sections.
+* The Metering Service is the accounting system of record (SoR) for the gateway's usage pipeline: it decides when an event is committed and audit-eligible. In `embedded` mode it also owns the accounting ledger. In `federated` mode the external platform is the ledger's accounting SoR and the Metering Service is the audit commit gate. Loki is a post-commit audit projection, never an accounting SoR.
 * Pacing (spend-rate policies such as daily sub-limits derived from a monthly budget). The architecture supports it in the Metering Service without changes to Praxis or the object model, but it is out of scope for the initial implementation.
 * Overage fallback levels (`group`, `organization`, `tenant`). The initial implementation supports only `soft` overage — charging the same budget past its limit. Fallback levels require resolving which fallback budget applies from group and organization membership that is only known at request time, which significantly complicates policy resolution, accounting, and flag computation. The flag schema and the admission contract are designed so fallback levels could be added later without changes to Praxis.
 * Multiple tenants per gateway. The initial implementation supports one tenant per gateway. Multi-tenant gateways may be considered in later releases.
@@ -59,8 +79,8 @@ Usage metering and budget enforcement is a major feature of AI Gateway and a ver
 flowchart LR
 
  subgraph obs["Observability"]
-       otel_collector["OTEL Collector"]
-       loki["Loki"]
+       otel_collector["OTEL Collector<br/>durable intake"]
+       loki["Loki<br/>post-commit audit"]
  end
  subgraph redis_system["Redis system"]
         redis[("Redis - admission flags")]
@@ -83,12 +103,12 @@ flowchart LR
     aigc -- manages --> praxis_pod
     aigc -- manages --> budget_system
     praxis -- read admit flag --> redis
-    praxis -. OTEL Logs .-> otel_collector
+    praxis -. OTLP usage record .-> otel_collector
     metering_service -- SQL --> postgres
     client["Client"] -- inference --> praxis
 
-    otel_collector -- CloudEvents --> metering_service
-    otel_collector -- OTEL Log --> loki
+    otel_collector -- CloudEvent --> metering_service
+    metering_service -- post-commit audit projection --> loki
     metering_service -- write admit flag --> redis
     metering_service -- metering APIs --> byom["Bring Your Own<br>Metering"]
 ```
@@ -98,8 +118,8 @@ Notes:
 - Praxis is the PEP (Policy Enforcement Point), and its entire budget input is an admission flag maintained in Redis by the Metering Service. Policy resolution, rate matching, cost computation, balance updates, and period renewal all happen in the Metering Service.
 - Praxis reads that flag through a crate published by the Metering Service. The crate owns the Redis key layout, value encoding, and key escaping, so no Praxis code names a key, and a layout change does not require a Praxis release.
 - Redis/Valkey holds the admission flags Praxis reads, plus the balance counters the Metering Service derives those flags from. The Metering Service is the only writer; Praxis reads with a shared read-only credential. Configuration objects (policies, rates, budget definitions) are never stored in Redis.
-- Accounting is asynchronous: Praxis emits a usage event after the response, and the Metering Service prices and persists it. Enforcement therefore reflects state as of the last accounted event rather than the current request (see [Admission Contract](#admission-contract)).
-- To limit the number of dependencies, this proposal does not assume the existence of a pub/sub system such as Kafka. However, adding one later can be considered as a mechanism to control back pressure and provide ordering for deduplication. The OTEL Collector could also be a candidate for deduplication, but this ADR does not prescribe an OTEL Collector design. We assume that an existing OTEL Collector is used and that it is at least capable of receiving the usage events and propagating them to both the SoR as OTEL logs and to the Metering Service as CloudEvents.
+- Accounting is asynchronous: Praxis emits one usage record after the response, and the Metering Service prices and persists it. The Metering Service is the accounting system of record for the gateway's usage pipeline and the only publisher of the post-commit audit projection to Loki; in `federated` mode the external platform owns the accounting ledger and commit means confirmed acceptance. Enforcement therefore reflects state as of the last accounted event rather than the current request (see [Admission Contract](#admission-contract)).
+- To limit the number of dependencies, this proposal does not assume the existence of a pub/sub system such as Kafka. However, adding one later can be considered as a mechanism to control back pressure and provide ordering for deduplication. The OTEL Collector could also be a candidate for deduplication, but this ADR does not prescribe an OTEL Collector design. We assume that an existing OTEL Collector is used and that it is at least capable of durable intake (persisting a usage record before acknowledging it), transforming it into a CloudEvent, and retrying delivery to the Metering Service. The collector has no path to Loki: audit publication starts only after the Metering commit (see [Consumption Emission](#consumption-emission)).
 
 #### Inference Flow (admission and accounting)
 
@@ -111,6 +131,7 @@ sequenceDiagram
     participant OTELCollector as OTEL Collector
     participant MeteringService as Metering Service
     participant Postgres
+    participant Loki
 
     Client->>Praxis: inference request
     Praxis->>Redis: admission read via crate<br>(user, groups, org, tenant)
@@ -120,20 +141,22 @@ sequenceDiagram
         Praxis->>Praxis: dispatch to model
         Note over Praxis: model responds
         Praxis-->>Client: inference response
-        Praxis-->>OTELCollector: OTEL Log (usage)
-        OTELCollector->>MeteringService: CloudEvent (usage)
+        Praxis-->>OTELCollector: one OTLP usage record (event_id)
+        Note over OTELCollector: persist to durable intake<br/>before acknowledging
+        OTELCollector-->>Praxis: ack after durable intake
+        OTELCollector->>MeteringService: CloudEvent (id = event_id)
         Note over MeteringService: Price against rate valid<br>at event.time
-        MeteringService->>Postgres: persist ledger rows
-        Note over MeteringService: Recompute admission flags<br>for affected identities
+        MeteringService->>Postgres: commit usage + charges<br/>+ audit outbox (one transaction)
+        Note over MeteringService: Commit is the audit gate
         MeteringService->>Redis: SET flag (only on change)
-        OTELCollector-->>OTELCollector: forward to Loki
+        MeteringService-->>Loki: publish post-commit audit projection<br/>(retry until accepted)
     else any identity denies (hard enforcement)
         Praxis-->>Client: 429 Too Many Requests
     else any identity is over (soft enforcement)
         Note over Praxis: set x-praxis-over-budget,<br>dispatch to model
         Note over Praxis: model responds
         Praxis-->>Client: inference response<br>+ x-praxis-over-budget
-        Note over Praxis,MeteringService: usage is emitted<br>and accounted
+        Note over Praxis,MeteringService: usage is emitted, committed,<br/>then audited post-commit
     end
 ```
 
@@ -186,15 +209,18 @@ On startup, Praxis needs no budget initialization at all. It reads flags per req
 
 ##### Consumption data
 
-Consumption data is the only accounting input. Praxis emits an OTEL Log after each response, the OTEL Collector transforms it into a CloudEvent, and the Metering Service prices it, persists it to the durable backend, and updates the admission flags (see [Consumption Emission](#consumption-emission)). Because the same pass prices, persists, and derives the flag, the ledger and the admission state cannot disagree.
+Consumption data is the only accounting input. Praxis emits one OTLP usage record after each response, the OTEL Collector durably accepts it and transforms it into a CloudEvent, and the Metering Service prices it, commits it to the durable backend, and updates the admission flags (see [Consumption Emission](#consumption-emission)). Because the same accounting pass prices, persists, and derives the flag, the ledger and the admission state cannot disagree. Loki receives only the resulting post-commit audit projection; it is not an independent copy of the pre-commit record.
 
 ##### Failure Modes
 
 | Scenario | Behavior |
 |---|---|
 | Redis unavailable | Praxis cannot read flags and applies its configured fail-open or fail-closed behavior (see [Open Questions](#open-questions)). Accounting is unaffected — the Metering Service keeps ingesting. On reconnect it republishes the full flag set, including after a data loss |
-| Metering Service unavailable | Flags freeze at their last values and usage events buffer in the collector. A prolonged outage can both admit traffic that should now be denied and deny traffic whose budget was since topped up. State converges when the service recovers and republishes |
-| Usage event lost | Balance and flags under-count that request until reconciliation rebuilds them from the ledger. Enforcement is wrong in the permissive direction until then |
+| Metering Service unavailable | Flags freeze at their last values and usage events buffer in the collector's durable intake. No audit record is published for that buffered usage while the Metering Service cannot commit, because there is no pre-commit collector-to-Loki path. A prolonged outage can both admit traffic that should now be denied and deny traffic whose budget was since topped up. State converges when the service recovers, commits the buffered events, and republishes flags; audit publication follows each commit |
+| Loki unavailable | The Metering Service continues to commit usage and update flags. The post-commit audit publisher retries with backoff and the audit outbox grows; accounting does not roll back and audit visibility is delayed, not lost |
+| Collector unavailable | No usage record is ingested, acknowledged, committed, or audited. There is no direct Praxis-to-Metering or Praxis-to-Loki fallback. A collector that cannot persist its intake must not acknowledge the record, so Praxis retries rather than treating the emission as delivered |
+| Usage event lost before the Metering commit | Balance, flags, and ledger under-count that request, and no audit record exists in Loki. Loki cannot recover a pre-metering loss. Prevention requires durable collector intake; a record that was durably accepted can be replayed from that intake (or from the emitting source). Reconciliation from Loki is not possible |
+| Usage event lost after the Metering commit | The accounting commit stands. The audit publisher retries from the durable outbox/projection store; duplicates are possible and are deduplicated by the stable event identity |
 
 
 #### Multi-Tenancy
@@ -268,7 +294,7 @@ Each **RateItem** contains:
 | `resource` | map | Resource matching keys (e.g., `model`, `provider`, `region`). An item matches when every one of its keys equals the event's corresponding key; keys left out are unconstrained, and an empty map matches every resource |
 | `costs` | map | BU per usage unit (e.g., `input_tokens: 3`, `output_tokens: 15`, `cache_read_tokens: 1`) |
 
-The resource and cost keys are dynamically set. Admins can provide any key-value pairs here. However, for end-to-end consistency the cost fields emitted by Praxis in the OTEL logs are shown in the [Consumption Emission](#consumption-emission) section.
+The resource and cost keys are dynamically set. Admins can provide any key-value pairs here. However, for end-to-end consistency the cost fields emitted by Praxis in the OTLP usage record are shown in the [Consumption Emission](#consumption-emission) section.
 
 #### Budget
 
@@ -470,7 +496,7 @@ This is accepted deliberately: the metering plane is a cost-control mechanism, n
 
 **Fleet coherence.** Every Praxis replica reads the same flags, so scaling the gateway adds readers, not writers, and each replica keeps no budget state.
 
-**Single writer.** All budget state has one owner, so balances and flags cannot drift apart.
+**Single writer.** All budget state has one owner, so balances and flags cannot drift apart. The Metering Service is also the only publisher of committed audit records to Loki; the collector has no independent audit path.
 
 **Cost stays private.** The contract carries facts and a state, never prices. The Metering Service can change how it rates usage — tiers, volume discounts, provider-specific pricing — without Praxis or the flag schema changing.
 
@@ -481,7 +507,7 @@ This is accepted deliberately: the metering plane is a cost-control mechanism, n
 | Who | Resolve user, groups, organization, and tenant from the request (already done for routing and authorization) |
 | Admission | Call the admission crate with those identities and the requested resource; the crate reads every identity level's flag and returns the most restrictive outcome (deny > over > allow) |
 | Enforcement | `deny` → 429; `over` → forward with `x-praxis-over-budget: true`; `allow` → forward |
-| Usage emission | Emit an OTEL Log with identity, resource, usage, and request id after the response — carrying the same identity and resource map that were passed to the admission crate, since the flags are keyed by their hashes |
+| Usage emission | Emit one OTLP usage record with a stable event id, identity, resource, usage, and request id after the response — carrying the same identity and resource map that were passed to the admission crate, since the flags are keyed by their hashes |
 | Flag read failure | Apply the configured fail-open or fail-closed behavior |
 
 Everything else — BU rates, balances, policies, flag aggregation, overage, renewal, reconciliation, pacing — lives in the budget system.
@@ -555,16 +581,18 @@ Praxis resolves the request's identities and reads their flags. A `deny` from an
 
 #### Phase 2: Accounting (after the response)
 
-Praxis emits an OTEL Log with the actual usage. The OTEL Collector transforms it into a CloudEvent and delivers it to the Metering Service. The Metering Service:
+Praxis emits one OTLP usage record with the actual usage. The OTEL Collector durably accepts it before acknowledging, transforms it into a CloudEvent whose `id` is the record's stable `event_id`, and delivers it to the Metering Service. The Metering Service:
 
 1. Prices the event against the rate version that was valid at `event.time`, so a rate change between the request and its ingestion cannot change what the request cost
-2. Appends the ledger rows for the request: one `usage` row for the event, plus one `usage_charges` row per budget charged
+2. Appends the ledger rows for the request: one `usage` row for the event, plus one `usage_charges` row per budget charged. The transaction that completes the event's settlement also inserts its audit outbox row
 3. Updates the balance for each charged budget
 4. Recomputes the admission flag for every identity object the charge touches, and writes the flags that changed
 
 Steps 2–4 are idempotent on the CloudEvent `id`, so a retried delivery cannot charge twice.
 
-Flags and ledger come out of the same accounting pass, so they cannot disagree. The Metering Service writes to Redis only when a balance or a flag changes (accounting, renewal, reconciliation).
+The audit commit point is the durable transaction that completes the event's ledger settlement and writes its audit outbox row. Only after that transaction commits may the post-commit audit publisher send the projection to Loki. Publication is asynchronous and independent of the Redis flag writes: a Redis problem must not block accounting or audit, and a Loki problem must not roll back accounting. If processing stops part-way through settlement, the existing per-charge deduplication completes the remaining charges on retry, and only then does the event become audit-eligible.
+
+Flags and ledger come out of the same accounting pass, so they cannot disagree. The Metering Service writes to Redis only when a balance or a flag changes (accounting, renewal, reconciliation). The audit projection is different: it is one-way ordered after the ledger commit, not atomically coupled to either Redis or Loki.
 
 **Flag write ordering.** If two accounting passes for the same identity finish out of order (whether within a single pod or across multiple pods), an older result could overwrite a newer one — for example, an older `allow` replacing a newer `deny`. This is acceptable because the balance counter is always correct (`DECRBY` in Redis is atomic), and the next event accounted for that budget will re-derive the flag from the current balance and correct it. The window where a flag is temporarily wrong is bounded by the same pipeline latency the overshoot model already accepts (see [Overshoot](#overshoot)) and is self-correcting — no external ordering, Lua scripts, or distributed locks are required.
 
@@ -594,9 +622,12 @@ This ensures that overspend in one period is not silently forgiven — it reduce
 | Scenario | Behavior |
 |---|---|
 | Redis unavailable at admission | Praxis cannot read flags and applies the configured fail-open or fail-closed behavior. Accounting is unaffected; flags are recomputed and republished on recovery |
-| Metering Service unavailable when a CloudEvent arrives | The collector retries delivery. Usage, balances, and flags are delayed together rather than split across two writers, so no state is correct while its counterpart is stale |
+| Metering Service unavailable when a CloudEvent arrives | The collector retains the record in durable intake and retries delivery. Usage, balances, and flags are delayed together rather than split across two writers, so no state is correct while its counterpart is stale. Audit output remains gated: no commit means no Loki record |
+| Loki unavailable | Metering commits and updates balances and flags normally. The post-commit audit publisher retries from the durable outbox; audit visibility is delayed and duplicates are possible on retry |
+| Collector unavailable | No usage is ingested or acknowledged, so nothing is committed or audited. There is no direct fallback path from Praxis to Metering or Loki |
 | Requests admitted between exhaustion and accounting | This is the accepted overshoot window. It is bounded by usage-event pipeline latency and recorded as overage in the ledger |
-| CloudEvent lost entirely | The balance, the flag, and the ledger all under-count the same request, so they stay mutually consistent. Reconciliation from the event pipeline's audit copy (Loki) can recover it |
+| CloudEvent lost before the Metering commit | The balance, the flag, and the ledger all under-count the same request, so they stay mutually consistent. No audit record exists in Loki, and Loki cannot recover it. Prevention requires durable intake; a record that was durably accepted can be replayed from the collector (or the emitting source), not reconciled from Loki |
+| Audit record lost after the Metering commit | The ledger and flags remain correct. The audit publisher replays the committed projection from the outbox/projection store; consumers deduplicate on the stable event identity |
 
 #### Event Deduplication
 
@@ -612,6 +643,14 @@ The Metering Service uses the CloudEvent `id` field as an idempotency key. The l
 The per-charge marker is what makes redelivery safe at fine grain: an event that was partially settled (the process died mid-accounting) completes its remaining budgets on retry without double-charging the settled ones.
 
 Deduplication protects the balances and flags as well as the ledger, because all three are updated in the same pass.
+
+#### Audit Deduplication and Replay
+
+Audit uses the same stable identity as accounting. Every audit record carries the CloudEvent `source` and `id` (the original OTLP `event_id`), the `request_id`, and the commit reference (the embedded `usage` id or the external acceptance reference in federated mode). `request_id` is for correlation only; `(source, id)` is the audit deduplication key.
+
+The audit publisher is at-least-once. It marks an outbox row published only after Loki accepts the record. A crash after Loki accepts but before that mark is written, or a timeout with an ambiguous result, can produce a duplicate on retry. Loki does not provide the idempotency needed to prevent this, so audit consumers must deduplicate on `(source, id)`. Replay is a publication operation, not an accounting operation: it re-reads the committed outbox or projection and never re-prices, re-charges, or rewrites flags. Replay can be selected by event id or commit reference and is safe to run more than once for the same reason. Once the outbox retention window has passed, replay is limited to the data retained in the committed ledger or projection store.
+
+This design does not claim exactly-once network delivery, and it does not claim instantaneous atomicity between the Metering commit and Loki visibility. It claims only that no audit record is published before the commit, and that every published audit record derives from a commit.
 
 ### Storage Architecture: Redis + Postgres
 
@@ -638,7 +677,7 @@ The marker table is write-only: nothing ever selects from it — its `ON CONFLIC
 
 However, if usage volume or analytical query complexity outgrows Postgres, a columnar store such as ClickHouse would be a natural successor for the usage ledger — it offers superior compression, faster aggregation over high-cardinality dimensions, and built-in time-series partitioning. The Metering Service implementation must abstract the storage layer behind an interface so that the durable backend can be replaced without affecting the rest of the system (admission flags, Redis balances, API contracts).
 
-When the Metering Service integrates with an external platform such as M360 or OpenMeter (see [Bring Your Own Metering](#bring-your-own-metering)), the external system is the durable store — the Metering Service persists nothing locally in that mode. Praxis is unaffected: it reads the same flags from Redis no matter which provider produced them.
+When the Metering Service integrates with an external platform such as M360 or OpenMeter (see [Bring Your Own Metering](#bring-your-own-metering)), the external system is the accounting system of record and durable store — the Metering Service persists no accounting ledger locally in that mode, only the audit publication state (outbox or replay cursor) described above. Praxis is unaffected: it reads the same flags from Redis no matter which provider produced them.
 
 Consumption data reaches the Metering Service via the OTEL pipeline. See the [Storage Schema](#storage-schema) section for details on the Postgres and Redis schemas.
 
@@ -1132,14 +1171,14 @@ A per-budget flag would force Praxis to learn which budgets exist for a request,
 
 ### Consumption Emission
 
-After a model responds, Praxis emits an OTEL Log record containing the resource identification and the actual usage. The OTEL Collector forwards it as a CloudEvent to the Metering Service, which prices it, persists it, and updates the admission flags. This is the only accounting path: the record that is persisted is the record that was priced.
+After a model responds, Praxis emits exactly one OTLP usage record containing the resource identification and the actual usage. The OTEL Collector durably accepts that record, transforms it into a CloudEvent, and delivers it to the Metering Service, which prices it, commits it, and updates the admission flags. This is the only accounting path: the record that is persisted is the record that was priced. There is no second emission from Praxis and no gateway dual-write. Loki receives only the post-commit audit projection described below.
 
 Two properties matter for correctness:
 
 - **Facts, not prices.** The event carries what happened — identity, resource keys, usage counters, request id, timestamp — and never a cost. Pricing is the Metering Service's business, so rate changes, volume discounts, and provider-specific pricing never leak into the Praxis contract or force a change to the flag schema.
 - **Priced at event time, not ingest time.** The Metering Service keeps a history of rate versions and prices each event against the version valid at `event.time`. An event that arrives late — after a rate change, or after its period closed — is still charged at the rate that applied when the request ran.
 
-The OTEL Log record carries the following attributes:
+The OTLP usage record carries the following attributes:
 
 ```json
 {
@@ -1147,6 +1186,7 @@ The OTEL Log record carries the following attributes:
   "SeverityText": "INFO",
   "Body": "inference_usage",
   "Attributes": {
+    "event_id": "evt-7f3a2b1c-4d5e-6f78-9a0b-1c2d3e4f5678",
     "request_id": "req-abc123",
     "identity.user": "alice",
     "identity.groups": ["engineering", "ml-team"],
@@ -1171,7 +1211,8 @@ The OTEL Log record carries the following attributes:
 
 | Field | Description |
 |---|---|
-| `request_id` | Unique request identifier for correlation |
+| `event_id` | Stable, globally unique usage-event identifier generated once by Praxis. It is copied unchanged to the CloudEvent `id`, the Metering idempotency key, and the audit deduplication key |
+| `request_id` | Unique request identifier for correlation. It is not the accounting or audit deduplication key |
 | `identity.*` | Full identity context of the request |
 | `resource.*` | Dynamic resource keys matching rate table entries (e.g., `model`, `provider`, `region`). The set of keys depends on how the rate tables are configured |
 | `usage.*` | Dynamic usage keys matching the cost keys in rate tables (e.g., `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`). New cost keys appear automatically when added to rate tables |
@@ -1182,11 +1223,11 @@ The `resource.*` fields are matched against rate table entries to find the appli
 cost_bu = sum(usage[key] * rate.costs[key]) for all keys in rate.costs
 ```
 
-This OTEL Log record is also forwarded to Loki for observability.
+The collector does not forward this record to Loki. It is the accounting input; Loki receives only the post-commit audit projection described below.
 
 #### CloudEvent
 
-The OTEL Collector transforms the Log record into a CloudEvent and sends it to the Metering Service via HTTP. The CloudEvent follows the [CloudEvents v1.0 specification](https://cloudevents.io/):
+The OTEL Collector transforms the durably accepted OTLP usage record into a CloudEvent and sends it to the Metering Service via HTTP. The CloudEvent follows the [CloudEvents v1.0 specification](https://cloudevents.io/):
 
 ```json
 {
@@ -1223,16 +1264,30 @@ The OTEL Collector transforms the Log record into a CloudEvent and sends it to t
 | Field | Description |
 |---|---|
 | `specversion` | CloudEvents specification version |
-| `id` | Unique event identifier (for deduplication) |
-| `source` | Originating Praxis instance |
+| `id` | Stable event identifier copied unchanged from the OTLP `event_id`. It is the Metering idempotency key and, together with `source`, the audit deduplication key |
+| `source` | Stable identity derived from the OTLP `Resource` (`service.name` and `service.instance.id`, e.g. `praxis/praxis-pod-abc-0`). It is preserved in the audit projection so `(source, id)` identifies the same usage event end to end |
 | `type` | Event type — `io.opendatahub.aigateway.usage.v1` |
 | `time` | Timestamp of the inference completion |
 | `data.request_id` | Unique request identifier for correlation |
-| `data.identity` | Full identity context from the OTEL Log |
+| `data.identity` | Full identity context from the OTLP usage record |
 | `data.resource` | Dynamic resource keys matching rate table entries |
 | `data.usage` | Dynamic usage keys matching rate table cost keys |
 
-In `embedded` mode, the Metering Service processes the CloudEvent, resolves the applicable budgets from the identity, computes the BU cost, and persists the event to the `usage` table in Postgres. In `federated` mode it forwards the event to the external platform instead (see [Federated Flow](#federated-flow-example-m360)). The identity context (groups, organization, tenant) is stored for group-level and org-level reporting; the user field is included only when user identity collection is enabled (see [PII in Identity Fields](#pii-in-identity-fields)). The usage records are also used to compute cumulative overage per budget for period carry-forward (see [Overage Tracking and Period Carry-Forward](#overage-tracking-and-period-carry-forward)). Metering data is exposed via the metering APIs for external systems (Bring Your Own Metering).
+In `embedded` mode, the Metering Service processes the CloudEvent, resolves the applicable budgets from the identity, computes the BU cost, and commits the event to the `usage` table in Postgres. In `federated` mode it forwards the event to the external platform instead and treats confirmed acceptance as the commit (see [Federated Flow](#federated-flow-example-m360) and [Commit and audit in federated mode](#commit-and-audit-in-federated-mode)). The identity context (groups, organization, tenant) is stored for group-level and org-level reporting; the user field is included only when user identity collection is enabled (see [PII in Identity Fields](#pii-in-identity-fields)). The usage records are also used to compute cumulative overage per budget for period carry-forward (see [Overage Tracking and Period Carry-Forward](#overage-tracking-and-period-carry-forward)). Metering data is exposed via the metering APIs for external systems (Bring Your Own Metering).
+
+#### Durable Intake and Acknowledgement
+
+The collector acknowledges an OTLP usage record only after it has persisted the record to durable intake storage (a persistent queue or write-ahead log). A memory-only queue does not satisfy this contract. If the collector cannot persist the record, it returns a retryable failure and does not acknowledge it; Praxis retries the same record with the same `event_id`. Once the record is durable, the collector transforms it and retries CloudEvent delivery until the Metering Service acknowledges the commit.
+
+The Metering Service acknowledges the CloudEvent only after the accounting commit is durable (in `embedded` mode) or after confirmed external acceptance and durable audit handoff (in `federated` mode). This produces at-least-once delivery with possible duplicates, not exactly-once network delivery. The stable `event_id` makes those duplicates harmless to accounting and identifiable to audit consumers.
+
+#### Commit-Gated Audit Publication
+
+The accounting commit is the only gate for Loki publication. The Metering Service is the accounting system of record for the gateway's usage pipeline: it alone decides when an event is committed and audit-eligible. In `embedded` mode it also owns the ledger, and the commit is the Postgres transaction that completes ledger settlement and writes the audit outbox row. In `federated` mode the external platform owns the accounting ledger, and the commit is its confirmed acceptance; a local send, a timeout, or a fire-and-forget forwarding call is not a commit.
+
+After the commit, the Metering Service's audit publisher reads the durable outbox or replayable post-commit projection and publishes an audit record to Loki. The projection is derived from committed usage, not from the collector's pre-commit record. The publisher marks the outbox entry published only after Loki accepts it. If Loki is unavailable, the commit stands and publication retries with backoff; if the Metering Service is unavailable, there is no commit and therefore no audit record for the buffered usage, even though the collector holds it. There is no path by which the collector can publish to Loki directly.
+
+The two stores are not atomically coupled. There is a window after the Metering commit during which the audit record is not yet visible in Loki, and a retry can create duplicate audit records. Neither exactly-once network delivery nor instantaneous atomicity across Metering and Loki is claimed. The guarantee is one-directional: no audit before commit, and audit eventually follows every commit while the durable outbox/projection is retained.
 
 ### Storage Schema
 
@@ -1240,7 +1295,7 @@ In `embedded` mode, the Metering Service processes the CloudEvent, resolves the 
 
 #### Postgres
 
-Postgres is the durable backend and the authoritative source of truth in `embedded` mode. In `federated` mode it is not used: all definitions and the usage ledger remain in the external platform, and the Metering Service treats the durable backend as a pluggable layer behind Redis.
+Postgres is the durable backend and the accounting system of record in `embedded` mode. In `federated` mode it is not used for accounting: all definitions and the usage ledger remain in the external platform, and the Metering Service treats the durable backend as a pluggable layer behind Redis. The audit outbox is publication state, not an accounting ledger; in either mode it (or an equivalent replay cursor) may be the only durable state the Metering Service keeps about an accepted event.
 
 All tables include a `tenant_id` column for multi-tenancy. Dynamic fields (resource keys, cost keys, usage values) are stored as JSONB. Reference fields, timestamps, and scalar values are separate columns.
 
@@ -1295,13 +1350,13 @@ Append-only ledger of usage records, one row per CloudEvent — the event-level 
 
 **User identity is optional.** The `identity` column stores group, organization, and tenant context — these are needed for group-level and org-level budget tracking and reporting. The `user` field within the identity JSONB is configurable and can be disabled by the operator. When disabled, the Metering Service still consumes the user identity from the CloudEvent at processing time for policy resolution and flag computation, but does not persist it in the usage table. This minimizes PII in the durable store while preserving per-user budget enforcement (which operates through Redis flags, not the usage table).
 
-When user identity collection is enabled, the usage table supports per-user usage reporting. When disabled, per-user reporting can be derived from Loki (which retains the full OTEL Log with identity) or the external billing system in federated mode.
+When user identity collection is enabled, the usage table supports per-user usage reporting. When disabled, per-user reporting can be derived from the post-commit audit projection in Loki (which retains the full identity context captured at commit) or the external billing system in federated mode. This fallback covers committed usage only: it cannot recover usage lost before the Metering commit, and it produces no records for uncommitted usage while the Metering Service is unavailable.
 
 | Column | Type | Description |
 |---|---|---|
 | `id` | bigserial | Primary key; referenced by `usage_charges.usage_id` |
 | `tenant_id` | text | Tenant scope |
-| `event_id` | text | CloudEvent `id` — idempotency key. Unique constraint on `(tenant_id, event_id)` prevents duplicate processing of a delivered event |
+| `event_id` | text | Stable OTLP `event_id`, carried unchanged as the CloudEvent `id` — idempotency key. Unique constraint on `(tenant_id, event_id)` prevents duplicate processing of a delivered event |
 | `request_id` | text | Request identifier for correlation |
 | `timestamp` | timestamptz | When the request completed |
 | `identity` | jsonb | Identity context. Always includes `groups`, `organization`, and `tenant`. The `user` field is included only when user identity collection is enabled (e.g., `{"user": "alice", "groups": ["engineering", "ml-team"], "organization": "research", "tenant": "acme-corp"}` or `{"groups": ["engineering"], "organization": "research", "tenant": "acme-corp"}` when disabled) |
@@ -1318,6 +1373,24 @@ The per-charge facts of the ledger: one row per budget charged per event. A sing
 | `usage_id` | bigint | References `usage(id)` with `ON DELETE CASCADE` — the event the charge belongs to |
 | `budget_ref` | text | Which budget was charged |
 | `bu_cost` | bigint | Computed BU cost charged to this budget |
+
+##### `audit_outbox`
+
+The transactional handoff between accounting and audit. In `embedded` mode, this is a Postgres table and the row is inserted in the same transaction that completes the event's ledger settlement. In `federated` mode, the same logical record may live in a separate durable audit store or be replaced by an equivalent replay cursor; it is not a local accounting ledger. In both modes it is publication state: it never feeds balances, admission flags, or usage reports. It exists so that audit publication is allowed only after commit and can be retried or replayed independently of the accounting write path.
+
+| Column | Type | Description |
+|---|---|---|
+| `id` | bigserial | Primary key |
+| `tenant_id` | text | Tenant scope |
+| `event_id` | text | Stable OTLP/CloudEvent event id. Unique constraint on `(tenant_id, event_id)` makes the audit handoff idempotent |
+| `source` | text | Stable CloudEvent `source`, preserved for the `(source, id)` audit deduplication key |
+| `commit_ref` | text | Embedded `usage` id or external-platform acceptance reference |
+| `payload` | jsonb | Post-commit audit projection, including the identity context captured at commit and the committed resource/usage facts |
+| `created_at` | timestamptz | When the commit made the event audit-eligible |
+| `published_at` | timestamptz | When Loki accepted the projection; null while publication is pending |
+| `publish_attempts` | integer | Number of publication attempts, for backoff and diagnostics |
+
+The publisher marks `published_at` only after Loki accepts the record. Rows can be pruned after a configurable post-publication retention window; after pruning, replay is limited to what the committed ledger or projection store retains.
 
 Usage queries aggregate over events: requests count `usage` rows (not charge rows), usage maps are summed once per event, and `bu_cost` is additive across an event's charges. Per-budget views (overage tracking, renewal, per-budget reporting) aggregate `usage_charges` directly.
 
@@ -1436,7 +1509,9 @@ The admission contract is identical in both modes: Praxis reads flags, the Meter
 | Rates | defined in the Metering Service API | defined in the external platform; the Metering Service holds no rate tables |
 | Budgets and limits | defined in the Metering Service API | defined in the external platform; the Metering Service holds no budget definitions |
 | Rating | Metering Service applies its rate tables | external platform rates |
-| Ledger | Postgres | external platform only — the Metering Service persists nothing locally |
+| Ledger | Postgres | external platform only — the Metering Service persists no local accounting ledger |
+| Accounting ledger system of record | Metering Service (Postgres) | external platform |
+| Audit commit point | durable ledger settlement plus audit outbox transaction | confirmed acceptance by the external platform |
 | Flag computation | derived from the local ledger and balances | derived solely from the platform's overage and budget-state signals |
 | Overage notification | not applicable (Metering Service computes overage locally) | required — external platform must expose an API for overage state |
 | Admission flags in Redis | yes | yes |
@@ -1447,7 +1522,7 @@ Praxis, the flag schema, and the OTEL pipeline are identical in both modes. That
 
 Handing the customer's platform the raw CloudEvents from the collector would deliver the usage, but every integration would then re-implement delivery, retries, deduplication, schema translation, and tenant binding. Keeping the Metering Service as the egress point means those are solved once, and the flag Praxis reads is produced by whoever owns the budget — so enforcement and reporting cannot disagree.
 
-The collector also forwards the OTEL Log to Loki. The CloudEvent is the canonical record of what was charged; the Loki copy exists so a lost or disputed event can be reconstructed and reconciled.
+The collector has no Loki path. The CloudEvent is the canonical accounting input, and the Metering Service is the only audit publisher. In `embedded` mode the committed ledger is the accounting system of record; in `federated` mode the external platform owns that ledger. In both modes Loki receives only the post-commit audit projection, so it cannot reconstruct usage that was lost before the commit.
 
 #### Mixed-spend budgets
 
@@ -1455,13 +1530,14 @@ An `embedded` budget only knows about inference spend, because inference usage e
 
 #### Pass-through accounting (federated mode)
 
-In `federated` mode the Metering Service keeps no local state: no rate tables, no budget definitions, no balance counters, and no usage ledger — Postgres is not used. All configuration and all accounting remain in the external platform. The Metering Service reduces to an adapter with three responsibilities:
+In `federated` mode the Metering Service keeps no local accounting state: no rate tables, no budget definitions, no balance counters, and no usage ledger — Postgres is not used for accounting. All configuration and all accounting remain in the external platform. The Metering Service reduces to an adapter with four responsibilities:
 
 | Responsibility | Description |
 |---|---|
 | Usage forwarding | Receive CloudEvents from the OTEL pipeline and forward them to the external platform, idempotently on the CloudEvent `id` where the platform supports it |
 | Signal translation | Consume the platform's overage and budget-state notifications and translate them into `allow` / `over` / `deny` |
 | Flag ownership | Write the admission flags to Redis — the only budget state the Metering Service holds |
+| Audit commit gating | Treat confirmed external acceptance as the commit, durably hand off the post-commit audit projection, and publish it to Loki. Never publish from the collector's pre-commit record |
 
 The responsibility split between the Metering Service and the external platform:
 
@@ -1473,7 +1549,14 @@ The responsibility split between the Metering Service and the external platform:
 | Pricing (USD or any currency), cost attribution, invoicing | External platform |
 | Contract and wallet management | External platform |
 | Usage ledger and reporting | External platform |
+| Audit commit reference | External platform acceptance; the Metering Service publishes the post-commit projection |
 | Overage / budget-state notification | External platform → Metering Service |
+
+#### Commit and audit in federated mode
+
+In `federated` mode the external platform is the accounting system of record for the ledger. The Metering Service remains the accounting system of record for the gateway's commit and audit decision: it is still the only admission-flag writer and the audit commit gate. "Commit" means confirmed acceptance of the usage event by the external platform, correlated to the CloudEvent `id` (and, where the platform supports it, idempotent on that id). A local send, an unacknowledged HTTP request, a timeout, or an asynchronous "received" response without acceptance semantics is not a commit. Provider-specific acceptance contracts — synchronous versus asynchronous acknowledgement, idempotency guarantees, and query/replay APIs — are an open design requirement (see [Open Questions](#open-questions)). Until a provider's contract is defined, its adapter must not publish audit as though acceptance were guaranteed.
+
+After confirmed acceptance, the Metering Service durably records the post-commit audit projection (an outbox or an equivalent replay cursor) and only then acknowledges the collector. The audit publisher then sends the projection to Loki and retries while Loki is unavailable. This audit state is not a local usage ledger: it does not make the Metering Service the ledger's accounting system of record and does not change the rule that accounting persists in the external platform. If the audit handoff cannot be made durable, the Metering Service must not acknowledge the CloudEvent; the collector retries, and the adapter must forward idempotently.
 
 **Overage notification requirement.** The external billing platform must expose an API — webhook, event stream, or polling endpoint — that the Metering Service can consume to learn when a subject enters overage, and when a budget is topped up or renewed, from the platform's perspective. The Metering Service uses these signals to update admission flags. Without this callback, the Metering Service has no visibility into budget state at all — in this mode it holds no independent accounting to fall back on.
 
@@ -1491,6 +1574,7 @@ sequenceDiagram
     participant OTELCollector as OTEL Collector
     participant MeteringService as Metering Service
     participant M360
+    participant Loki
 
     Client->>Praxis: inference request
     Praxis->>Redis: admission read via crate
@@ -1499,10 +1583,13 @@ sequenceDiagram
     alt allow / over (or no budget applies)
         Praxis->>Praxis: dispatch to model
         Praxis-->>Client: inference response
-        Praxis-->>OTELCollector: OTEL Log (usage)
-        OTELCollector->>MeteringService: CloudEvent (usage)
-        MeteringService->>M360: forward CloudEvent<br>(no local persistence)
+        Praxis-->>OTELCollector: one OTLP usage record (event_id)
+        Note over OTELCollector: durable intake before ack
+        OTELCollector->>MeteringService: CloudEvent (id = event_id)
+        MeteringService->>M360: forward CloudEvent<br>(no local accounting persistence)
         Note over M360: prices the event and charges<br>its own budget / wallet
+        M360-->>MeteringService: confirmed acceptance (commit)
+        MeteringService-->>Loki: publish post-commit audit projection<br/>(retry until accepted)
     else deny
         Praxis-->>Client: 429 Too Many Requests
     end
@@ -1523,10 +1610,11 @@ Notes on when flags change:
 - **Overshoot.** The window between a budget being exhausted in M360 and the `deny` flag being written includes M360's processing, so it is wider than in embedded mode. The overshoot model (see [Overshoot](#overshoot)) still applies, with the external platform's latency folded into the accepted window.
 - **Recovery.** A top-up or period renewal reported by M360 flips the affected flags back to `allow` through the same adapter path. If notifications are lost, polling the platform's budget state (where supported) serves as the reconciliation fallback, mirroring the republish-on-reconnect behavior of embedded mode.
 - The flag write path is shared with embedded accounting, so single-writer ownership and the most-restrictive read contract (see [API: Admission Read](#api-admission-read)) apply unchanged. Deduplication applies to forwarding rather than to a local ledger: the Metering Service must not re-send an event the platform already accepted.
+- **Audit follows acceptance.** The collector has no Loki path. The audit projection is published only after M360 confirms acceptance; until then no audit record exists in Loki. A timeout or an ambiguous forwarding result is not commit and must be retried or reconciled, never audited as success.
 
 ##### Pull variant (on-demand budget state)
 
-When the external platform does not offer push notifications, the Metering Service checks a budget-state endpoint on demand. Usage forwarding is identical to the push flow — only the direction of the overage signal changes: instead of M360 calling out, the Metering Service asks. Two trigger strategies, typically combined:
+When the external platform does not offer push notifications, the Metering Service checks a budget-state endpoint on demand. Usage forwarding, confirmed-acceptance commit, and post-commit audit publication are identical to the push flow — only the direction of the overage signal changes: instead of M360 calling out, the Metering Service asks. Two trigger strategies, typically combined:
 
 - **Fixed interval.** A background loop checks every subject in the poll set every N seconds. Simple and predictable, but it spends the same API budget on idle subjects as on busy ones, and freshness is bounded by the interval regardless of consumption.
 - **Event-driven re-check (adaptive).** The Metering Service caches the last-known budget state per subject — in memory, a cache rather than durable state — and tracks the usage it has forwarded since that check. When a new CloudEvent arrives and the usage accumulated since the last check brings the subject close to its last-known remaining balance, it re-queries the platform before the next requests are admitted against a stale `allow`. Far from the limit, the cached state stands and no call is made.
@@ -1538,12 +1626,16 @@ sequenceDiagram
     participant OTELCollector as OTEL Collector
     participant MeteringService as Metering Service
     participant M360
+    participant Loki
 
     Note over MeteringService: in-memory cache:<br>last-known budget state per subject,<br>usage forwarded since last check
 
-    Praxis-->>OTELCollector: OTEL Log (usage)
-    OTELCollector->>MeteringService: CloudEvent (usage)
+    Praxis-->>OTELCollector: one OTLP usage record (event_id)
+    Note over OTELCollector: durable intake before ack
+    OTELCollector->>MeteringService: CloudEvent (id = event_id)
     MeteringService->>M360: forward CloudEvent
+    M360-->>MeteringService: confirmed acceptance (commit)
+    MeteringService-->>Loki: publish post-commit audit projection<br/>(retry until accepted)
     MeteringService->>MeteringService: add event usage to<br>usage-since-check
 
     alt usage-since-check approaches the<br>last-known remaining balance
@@ -1569,9 +1661,9 @@ Notes on the on-demand variant:
 
 | Pattern | Description |
 |---|---|
-| Push (webhook/event) | The Metering Service forwards consumption events to an external system's ingestion endpoint (e.g., OpenMeter's event API or M360's usage API) as they are persisted |
+| Push (webhook/event) | The Metering Service forwards consumption events to an external system's ingestion endpoint (e.g., OpenMeter's event API or M360's usage API) as they are committed (embedded: persisted locally; federated: accepted by the platform) |
 | Pull (metering API) | The external system queries the Metering Service's metering APIs to retrieve consumption data on its own schedule |
-| Backend replacement | The external system is the durable store — this is `federated` mode. All definitions, budgets, and the usage ledger live in the external platform; the Metering Service persists nothing locally. Redis remains the operational store — Praxis and the OTEL pipeline are unaffected |
+| Backend replacement | The external system is the durable accounting store — this is `federated` mode. All definitions, budgets, and the usage ledger live in the external platform; the Metering Service persists no local accounting ledger, only audit publication state (outbox or replay cursor). Redis remains the operational store — Praxis and the OTEL pipeline are unaffected |
 
 #### What the external system receives
 
@@ -1629,15 +1721,15 @@ CloudEvents are emitted only by the OTEL Collector, in-cluster. The collector ru
 - **The tenant is not self-attested.** `X-Tenant` arrives set by Praxis, which serves exactly one tenant — the same per-gateway binding that governs CloudEvent ingestion. A user cannot direct the query at another tenant.
 - **Identity dimensions are rejected in `group_by`.** The endpoint returns only the caller's own data and cannot expose other users' usage (see [Personal Usage](#personal-usage)).
 
-`/usage/me` returns data only when user identity collection is enabled. When disabled, the usage table holds no per-user rows and per-user reporting falls back to Loki (see [PII in Identity Fields](#pii-in-identity-fields)).
+`/usage/me` returns data only when user identity collection is enabled. When disabled, the usage table holds no per-user rows and per-user reporting falls back to the post-commit audit projection in Loki (see [PII in Identity Fields](#pii-in-identity-fields)). That projection covers committed usage only; it cannot recover usage lost before the Metering commit.
 
 ### Observability
 
 The budget system produces observability data at multiple levels:
 
-#### OTEL Logs (via Praxis)
+#### OTLP usage records and audit logs (via Praxis)
 
-Praxis emits an OTEL Log record after each inference response containing full identity, resource, and token usage. These logs are forwarded to Loki for observability and to the Metering Service (as CloudEvents) for durable persistence. See [Consumption Emission](#consumption-emission) for the exact log structure.
+Praxis emits one OTLP usage record after each inference response containing full identity, resource, and token usage. The collector durably accepts it and delivers it as a CloudEvent to the Metering Service for accounting. Only after the Metering commit does the audit publisher send the post-commit audit projection to Loki. Loki therefore contains committed audit records, not the pre-commit OTLP record, and there is no collector-to-Loki path. See [Consumption Emission](#consumption-emission) for the exact record structure and [Commit-Gated Audit Publication](#commit-gated-audit-publication) for the ordering guarantee.
 
 #### Metrics
 
@@ -1652,6 +1744,8 @@ The Metering Service exposes Prometheus metrics for monitoring. The admission pa
 | Flag recompute latency | Metering Service | Histogram of recomputing and writing admission flags after an accounting pass |
 | Usage event lag | Metering Service | Difference between `event.time` and ingest time, per tenant |
 | CloudEvent ingestion | Metering Service | Counter and latency of CloudEvent processing |
+| Audit publication lag | Metering Service | Time between the accounting commit and Loki acceptance of the post-commit audit projection; grows while Loki is unavailable |
+| Audit outbox backlog | Metering Service | Committed audit records awaiting publication to Loki |
 
 #### Alerts
 
@@ -1688,6 +1782,7 @@ The RHOAI UI can query the Metering Service metering APIs to display:
 | 7 | **Metering enablement model** | **Decided: global.** Metering applies to every Praxis tenant once the service is installed — customers need no extra installation step. There is no per-tenant opt-in switch. Per-tenant annotations may override only failure policy and timeout. Revisit only if a per-tenant toggle becomes necessary. |
 | 8 | **Tenant identifier source** | The key layout and the admission filter need one tenant string. Usage telemetry carries the tenant namespace as `service.namespace`, while the examples in this document use short tenant IDs such as `acme-corp`. Which is authoritative, and how is the default tenant represented? The value must be non-empty and identical in the Redis key prefix, the event's `identity.tenant`, and the filter configuration |
 | 9 | **Install-time default and upgrade behavior** | What is the default for the `aigateway.metering` sub-component, and what does an upgrade do to existing installations? A default-on component adds a service — and its external Postgres/Redis prerequisites — to every installation; a default-off component leaves metering unavailable until explicitly enabled |
+| 10 | **Federated commit and audit handoff contract** | Commit is defined as confirmed acceptance by the external platform, but the acceptance signal (synchronous response vs asynchronous acknowledgement), idempotency guarantees, and query/replay API are provider-specific. Which providers can confirm acceptance, and what durable audit outbox or replay cursor is required where they cannot? Until a provider's contract is defined, its adapter must not publish audit on a timeout or fire-and-forget delivery |
 
 
 ## Alternatives
@@ -1729,6 +1824,7 @@ All communication between components happens exclusively within the Kubernetes c
 - **Praxis → Redis** (read admission flags) — in-cluster only, shared read-only secret
 - **Metering Service → Redis** (balance and flag writes) — in-cluster only
 - **OTEL Collector → Metering Service** (CloudEvent ingestion) — in-cluster only, never exposed publicly
+- **Metering Service → Loki** (post-commit audit projection) — in-cluster only; there is no collector-to-Loki path
 
 Praxis makes no localhost calls and has no budget component beside it; the only new dependency in its request path is a Redis read.
 
@@ -1758,10 +1854,11 @@ Identity data (user names, group names, organization names, tenant IDs) flows th
 
 | Store | Where identity appears | Retention concern |
 |---|---|---|
-| Postgres (`usage` table) | `identity` JSONB column always includes groups, organization, and tenant. The `user` field is configurable — when user identity collection is disabled, usernames are not persisted. The `event_id` links back to the OTEL Log in Loki for full audit recovery | When user identity is enabled, data retention policies for the `usage` table should align with the organization's privacy requirements. When disabled, the usage table contains no PII beyond group and organization names |
+| Postgres (`usage` table) | `identity` JSONB column always includes groups, organization, and tenant. The `user` field is configurable — when user identity collection is disabled, usernames are not persisted. The `event_id` links the committed row to the post-commit audit record in Loki; it cannot link to a pre-commit record because none is sent to Loki | When user identity is enabled, data retention policies for the `usage` table should align with the organization's privacy requirements. When disabled, the usage table contains no PII beyond group and organization names |
+| Postgres (`audit_outbox` table) | The post-commit audit `payload` includes the identity context captured at commit, including `user` when it was present on the event, even if the `usage` table omits it | This is transient publication state, not the usage ledger. Retention is bounded by the post-publication outbox window; prune it promptly and protect it with the same controls as other identity data |
 | Postgres (`budget_policies` table) | Subject names in the `subjects` JSONB column (e.g., `{"kind": "user", "name": "alice"}`) | Policy definitions are operator-managed configuration, not usage data. Retention follows the policy lifecycle |
 | Redis (key names) | Admission flag keys embed identity names: `ai-metering:{tenant}:admit:user:alice:{hash}`, `ai-metering:{tenant}:admit:group:{org_id}/data-science:{hash}` | Key names persist in Redis snapshots (RDB/AOF), diagnostic output (`KEYS`, `SCAN`, `MONITOR`), and slow-log entries. Operators should treat Redis key names as identity data |
-| OTEL Log / CloudEvent | `identity` object in the event payload | Forwarded to Loki and the Metering Service. Loki retention policies apply. This is the authoritative record of who made each request |
+| OTLP usage record / CloudEvent | `identity` object in the event payload | Sent only to the collector and then the Metering Service, never directly to Loki. Loki receives the post-commit audit projection. Loki retention policies apply. For committed usage, the projection is the audit record of who made the request; its absence does not prove that no request occurred when the collector or Metering Service was unavailable |
 
 Operators should ensure that Redis persistence files (RDB snapshots, AOF logs) are protected with the same access controls as identity data. Redis diagnostic commands (`KEYS`, `SCAN`, `MONITOR`) expose key names and should be restricted to authorized operators. If the organization requires that identity names not persist outside the Metering Service, the key layout could be changed to use hashed identity names (similar to the resource hash), at the cost of debuggability — this is an implementation decision, not an architectural one.
 
@@ -1780,10 +1877,11 @@ We recommend that the Metering Service be implemented in Go. Go is the primary l
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
 | **Redis data loss** — Redis restart or crash loses balance counters and admission flags | Medium | High | The Metering Service republishes the full flag set on reconnect, so admission recovers without waiting for new usage; balances are rebuilt by replaying the ledger. Enforcement is permissive between the loss and the republish, which is why Redis persistence still matters |
-| **Usage event loss** — a CloudEvent never reaches the Metering Service (e.g., OTEL pipeline failure) | Low | Medium | The balance, flag, and ledger under-count together, so they stay consistent with each other; the missing usage can be recovered from the OTEL Log copy in Loki |
+| **Usage event loss before the Metering commit** — a CloudEvent never reaches the Metering Service (e.g., OTEL pipeline failure) | Low | Medium | The balance, flag, and ledger under-count together, and no audit record exists in Loki. Loki cannot recover a pre-metering loss. Prevention requires durable collector intake; a record that was durably accepted can be replayed from that intake or the emitting source |
+| **Audit publication backlog** — Loki is unavailable or the audit publisher stalls | Medium | Low | Metering commits and admission flags continue normally. The post-commit audit publisher retries from the durable outbox; alert on audit publication lag and outbox backlog. Duplicates are possible on retry and are deduplicated by `(source, id)` |
 | **Flag staleness** — the Metering Service stalls or loses Redis, so admission keeps serving the last flags written | Medium | Medium | Alert on flag recompute age and usage-event lag. Bound the acceptable staleness (see Open Questions) rather than assuming flags are always current |
 | **Accepted overshoot** — requests admitted between a budget's exhaustion and the flag write are charged but not prevented | Medium | Low | Bounded by usage-event pipeline latency and recorded as overage; `deduct_overage` carries the debt into the next period. Tune the pipeline and alert on overshoot above the accepted threshold |
-| **Metering Service as a single writer** — an outage freezes flags for every tenant | Medium | Low | Admission continues from the last-known flags; usage buffers in the collector and is priced on recovery. The blast radius is stale enforcement, not lost traffic |
+| **Metering Service as a single writer** — an outage freezes flags for every tenant | Medium | Low | Admission continues from the last-known flags; usage buffers in the collector's durable intake and is priced on recovery. Audit output remains gated until commit because there is no collector-to-Loki fallback. The blast radius is stale enforcement and delayed audit, not lost traffic |
 | **Crate release coupling** — Praxis cannot adopt a storage-layout change, or pick up a fix in the read path, without a new release of the crate it links | Low | Medium | Semver with a compatibility window; the crate is tested against Redis and Valkey in its own CI before Praxis bumps it, and its read API is small enough to stay stable |
 
 
